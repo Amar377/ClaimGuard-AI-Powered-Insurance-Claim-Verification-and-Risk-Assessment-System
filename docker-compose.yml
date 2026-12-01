@@ -1,0 +1,51 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: claimguard_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-localdevpassword}
+    ports: ["127.0.0.1:15432:5432"]
+    volumes: ["claimguard_db:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d claimguard_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  backend:
+    image: claimguard-backend
+    build: ./backend
+    user: "10001:10001"
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD:-localdevpassword}@db:5432/claimguard_db
+      FRONTEND_ORIGINS: http://localhost:5173
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      db: {condition: service_healthy}
+      uploads-init: {condition: service_completed_successfully}
+    volumes: ["claimguard_uploads:/app/uploads"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  uploads-init:
+    image: claimguard-backend
+    pull_policy: never
+    user: "0:0"
+    entrypoint: ["sh", "-c"]
+    command: ["chown -R 10001:10001 /app/uploads"]
+    volumes: ["claimguard_uploads:/app/uploads"]
+    restart: "no"
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: /api
+    ports: ["127.0.0.1:5173:80"]
+    depends_on:
+      backend: {condition: service_healthy}
+volumes:
+  claimguard_db:
+  claimguard_uploads:

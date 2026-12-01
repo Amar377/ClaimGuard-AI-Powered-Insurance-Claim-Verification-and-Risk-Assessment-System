@@ -1,0 +1,17 @@
+MOTOR INSURANCE CLAIM FORM SYNTHETIC TEST DOCUMENT — NOT A REAL
+INSURANCE CLAIM
+
+Claimant Name: Arjun Mehta Policy Number: CAR-2026-782145 Vehicle Make:
+Maruti Suzuki Vehicle Model: Baleno Vehicle Registration Number: PB 10
+CD 7821 Incident Date: 21-11-2026 Incident Time: 6:45 PM Incident
+Location: Jalandhar, Punjab, India Claim Amount: INR 62,500
+
+Incident Description: On 21 November 2026 at approximately 6:45 PM,
+Arjun Mehta was driving his Maruti Suzuki Baleno near Jalandhar, Punjab.
+Due to heavy rain and slippery road conditions, the vehicle skidded and
+collided with a roadside barrier. The front bumper, right-side
+headlight, bonnet and front fender were damaged. No injuries were
+reported.
+
+Declaration: This document contains fictional information created solely
+for software testing.
