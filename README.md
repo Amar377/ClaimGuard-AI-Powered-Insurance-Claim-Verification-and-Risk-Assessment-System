@@ -82,6 +82,18 @@ Supported provider models are exposed only by the backend:
 
 The global provider/model/routing selection is persisted in PostgreSQL through migration `20261202_07`. Only an `admin` user may change it.
 
+### Switch provider from PowerShell
+
+For local development (`AUTH_ENABLED=false`), choose a provider whose key is configured in `backend/.env`:
+
+```powershell
+$body = @{ provider = 'groq'; model = 'openai/gpt-oss-120b'; routing_mode = 'manual' } | ConvertTo-Json
+Invoke-RestMethod -Method Put -Uri 'http://127.0.0.1:8000/api/ai/configuration' -ContentType 'application/json' -Headers @{ 'X-Actor' = 'local-admin' } -Body $body
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/ai/providers'
+```
+
+Use `routing_mode = 'automatic'` to allow fallback. In authenticated mode, first POST to `/api/auth/login` with an admin account, then send `Authorization = "Bearer $($login.access_token)"` in the configuration request headers. The selected provider/model is saved in PostgreSQL and survives backend restarts.
+
 ## Authentication
 
 Local development may use `AUTH_ENABLED=false`. Set `AUTH_ENABLED=true`, `AUTH_TOKEN_SECRET` and `AUTH_USERS_JSON` for token-authenticated deployments. Generate a password hash and signing secret with:

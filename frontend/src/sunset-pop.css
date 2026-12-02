@@ -371,18 +371,6 @@ footer{color:#806255}
 .recommendation-separation>span,.reviewer-decision-summary small{color:#684F44}
 .reviewer-decision-summary{border-color:#E4CDBB;background:#FFF9F1}
 .recommendation-foot{color:#526348}
-.issue-resolution-panel{border-color:#D4AD5E;background:#FFF6E5}
-.issue-resolution-heading h3,.issue-list h4{color:#6D511B}
-.issue-resolution-heading p,.issue-permission-note,.issue-empty{color:#745D49}
-.issue-count{background:#F8EBCF;color:#6D511B}
-.issue-record{border-color:#E4CFAD;background:#FFFCF8}
-.issue-record>b{color:#49382F}
-.issue-record label{color:#624D43}
-.issue-record textarea{border-color:#CDB99D;background:#fff;color:#382B27}
-.issue-record textarea:focus{outline-color:#9B762F}
-.issue-record.resolved{border-color:#AEC6A5;background:#F0F6EC}
-.issue-record.resolved>b,.issue-record.resolved p{color:#3F5B35}
-.issue-record.resolved small{color:#58744D}
 .decision-blocked{border-color:#D4AD5E;background:#FFF1D1;color:#6D511B!important}
 @media(max-width:760px){
   .recommendation-card{align-items:stretch;flex-direction:initial}

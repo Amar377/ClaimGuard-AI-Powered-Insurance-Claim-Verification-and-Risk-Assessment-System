@@ -54,6 +54,19 @@ class FieldEvidence(BaseModel):
     filename: str | None = None
     page_number: int | None = Field(default=None, ge=1)
     verified: bool = False
+
+    @field_validator('quote', mode='before')
+    @classmethod
+    def normalize_quote(cls, value):
+        # Providers sometimes emit null or numeric placeholders for unavailable quotes.
+        # Preserve the field shape; downstream provenance checks will reject empty evidence.
+        if value is None:
+            return ''
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return str(value)
+        return ''
 class ExtractedClaim(BaseModel):
     claimant_name: str | None = None
     policy_number: str | None = None

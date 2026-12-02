@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     environment: str = 'development'
     api_prefix: str = '/api'
     database_url: str = Field(..., alias='DATABASE_URL')
-    frontend_origins: str = 'http://localhost:5173'
+    frontend_origins: str = 'http://localhost:5173,http://127.0.0.1:5173'
     gemini_api_key: str = ''
     gemini_model: str = 'gemini-3.5-flash-lite'
     groq_api_key: str = ''

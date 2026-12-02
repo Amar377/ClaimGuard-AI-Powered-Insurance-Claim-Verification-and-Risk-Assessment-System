@@ -11,6 +11,16 @@ def test_chunking():
     parts=chunk_text('a'*25000,10000); assert len(parts)>=3 and ''.join(parts)=='a'*25000
 def test_estimate_tokens(): assert estimate_tokens('a'*400)==100
 def test_safe_json(): assert safe_json('```json\n{"ok": true}\n```')=={'ok':True}
+def test_safe_json_normalizes_provider_preamble_to_object():
+    assert safe_json('Here is the result:\n{"ok": true, "note": "a } brace"}') == {'ok': True, 'note': 'a } brace'}
+def test_safe_json_rejects_non_object_json():
+    import pytest
+    with pytest.raises(ValueError, match='one JSON object'):
+        safe_json('[{"ok": true}]')
+
+def test_field_evidence_normalizes_null_or_non_string_quote():
+    assert FieldEvidence(quote=None).quote == ''
+    assert FieldEvidence(quote=123).quote == '123'
 
 def _compare_document_field(field, values, quotes=None, filenames=None, page_numbers=None):
     documents = []

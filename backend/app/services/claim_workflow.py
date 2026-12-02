@@ -29,15 +29,35 @@ FIELD_LABELS = {
 
 
 def safe_json(text: str):
-    text = text.strip()
-    text = re.sub(r'^```(?:json)?|```$', '', text, flags=re.I).strip()
+    if not isinstance(text, str):
+        raise ValueError('Model output must be a JSON string.')
+    text = text.lstrip('\ufeff').strip()
+    fenced = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', text, flags=re.I | re.S)
+    if fenced:
+        text = fenced.group(1).strip()
     try:
-        return json.loads(text)
+        payload = json.loads(text)
     except json.JSONDecodeError:
-        match = re.search(r'\{.*\}', text, re.S)
-        if not match:
+        # Some providers add a short preamble or reasoning marker despite JSON mode.
+        # Decode from each object boundary so braces inside quoted strings are handled
+        # by the JSON decoder, instead of a greedy regular expression.
+        decoder = json.JSONDecoder()
+        payload = None
+        for index, character in enumerate(text):
+            if character != '{':
+                continue
+            try:
+                candidate, _end = decoder.raw_decode(text[index:])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, dict):
+                payload = candidate
+                break
+        if payload is None:
             raise
-        return json.loads(match.group(0))
+    if not isinstance(payload, dict):
+        raise ValueError('Model output must be one JSON object, not an array or scalar.')
+    return payload
 
 
 def chunk_text(text: str, limit: int = 12000):
@@ -1026,26 +1046,73 @@ async def _analyze_claim_locked(
             note_extraction_provider(result.provider)
             try:
                 parsed = ExtractedClaim.model_validate(safe_json(result.text))
-            except (json.JSONDecodeError, ValidationError) as exc:
+            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
                 last_error = exc
+
+                # Log the structured-output failure without logging claim contents.
+                if isinstance(exc, json.JSONDecodeError):
+                    print(
+                        "[EXTRACTION JSON ERROR] "
+                        f"Line={exc.lineno}, Column={exc.colno}, Message={exc.msg}"
+                    )
+                elif isinstance(exc, ValidationError):
+                    print(
+                        "[EXTRACTION SCHEMA ERROR]",
+                        exc.errors(include_input=False),
+                    )
+                else:
+                    print(f"[EXTRACTION JSON ERROR] {str(exc)}")
+
                 record_run(
-                    db, claim.id, 'extraction', result,
-                    success=False, error='invalid_structured_output',
+                    db,
+                    claim.id,
+                    'extraction',
+                    result,
+                    success=False,
+                    error='invalid_structured_output',
                     analysis_session_id=analysis_session_id,
                 )
+
+                # One bounded retry for malformed or schema-invalid JSON.
                 if _attempt == 0:
                     continue
                 break
-            route_reasons.append({'provider': result.provider, 'model': result.model, 'reason': reason})
-            record_run(db, claim.id, 'extraction', result, analysis_session_id=analysis_session_id)
-            break
-        if parsed is None:
-            reason = (
-                str(last_error)
-                if type(last_error) is ValueError or isinstance(last_error, ProviderError)
-                else type(last_error).__name__
+
+            route_reasons.append({
+                'provider': result.provider,
+                'model': result.model,
+                'reason': reason,
+            })
+            record_run(
+                db,
+                claim.id,
+                'extraction',
+                result,
+                analysis_session_id=analysis_session_id,
             )
-            raise ValueError(f'Extraction failed safely after bounded retry on chunk {index}: {reason}')
+            break
+
+        if parsed is None:
+            if isinstance(last_error, json.JSONDecodeError):
+                failure_reason = (
+                    f'Invalid JSON at line {last_error.lineno}, '
+                    f'column {last_error.colno}: {last_error.msg}'
+                )
+            elif isinstance(last_error, ValidationError):
+                failure_reason = (
+                    'Structured output did not match the extraction schema: '
+                    f'{last_error.errors(include_input=False)}'
+                )
+            elif isinstance(last_error, (ValueError, ProviderError)):
+                failure_reason = str(last_error)
+            elif last_error is not None:
+                failure_reason = type(last_error).__name__
+            else:
+                failure_reason = 'Unknown extraction failure'
+            raise ValueError(
+                f'Extraction failed safely after bounded retry on chunk {index}: '
+                f'{failure_reason}'
+            )
         extraction_proposals.append({
             'source_document_ids': [document.id for document in part_documents],
             'source_filenames': [document.filename for document in part_documents],

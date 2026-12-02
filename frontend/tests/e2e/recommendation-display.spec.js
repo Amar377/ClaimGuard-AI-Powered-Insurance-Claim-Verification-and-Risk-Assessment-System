@@ -184,7 +184,6 @@ const documentsByClaim = {
 
 async function mockClaimApi(page) {
   const decisions = [];
-  const resolutions = [];
   const claimState = structuredClone(claims);
   await page.route('**/api/**', async (route) => {
     const request = route.request();
@@ -224,31 +223,12 @@ async function mockClaimApi(page) {
         decisions.push(await request.postDataJSON());
         return fulfill({ claim_id: claimId, status: 'verified', decision: 'approve', saved: true });
       }
-      if (childPath === 'issues/resolve' && method === 'POST') {
-        const body = request.postDataJSON();
-        claim.issues = (claim.issues || []).filter((issue) => issue !== body.issue);
-        claim.issue_history = (claim.issue_history || []).map((item) => item.issue === body.issue
-          ? {
-            ...item,
-            status: 'resolved',
-            resolved_at: '2026-12-02T12:00:00Z',
-            resolved_by: 'Test Reviewer',
-            resolution_note: body.resolution_note,
-            resolution_basis: body.resolution_basis || null,
-          }
-          : item);
-        claim.final_recommendation.unresolved_issues = ['Independent verification is unavailable.'];
-        claim.final_recommendation.review_required = true;
-        claim.status = 'under_review';
-        resolutions.push(body);
-        return fulfill(claim);
-      }
       if (!childPath && method === 'GET') return fulfill(claim || { detail: 'Claim not found' }, claim ? 200 : 404);
     }
 
     return fulfill({ detail: `Unhandled mock API route: ${method} ${path}` }, 404);
   });
-  return { decisions, resolutions };
+  return { decisions };
 }
 
 async function openClaim(page, claimant) {
@@ -334,32 +314,18 @@ test('legacy recommendation objects render with safe fallbacks', async ({ page }
   await expect(card).toContainText('Automatic decision taken: No');
 });
 
-test('resolves an issue with an auditable note and basis before final decisions', async ({ page }) => {
-  const { resolutions, decisions } = await mockClaimApi(page);
+test('hides issue resolution controls and keeps final decisions blocked for unresolved issues', async ({ page }) => {
+  const { decisions } = await mockClaimApi(page);
   await page.goto('/');
   await page.getByRole('button', { name: 'Claims workspace' }).click();
-  await openClaim(page, 'Chitra Reviewer');
-
-  const issuePanel = page.locator('.issue-resolution-panel');
-  await expect(issuePanel.locator('.unresolved-issue-list')).toContainText(
+  const card = await openClaim(page, 'Chitra Reviewer');
+  await expect(page.locator('.issue-resolution-panel')).toHaveCount(0);
+  await expect(card.locator('.unresolved-section')).toContainText(
     'Conflict: Claim amounts disagree between estimate and claim form.',
   );
-  await issuePanel.getByLabel('Resolution note (required)').fill('Reviewed both source documents.');
-  await issuePanel.getByLabel('Factual resolution basis (required)')
-    .fill('The signed estimate supersedes the earlier unsigned form.');
-  page.once('dialog', (dialog) => dialog.accept('Test Reviewer'));
-  await issuePanel.getByRole('button', { name: 'Record resolution' }).click();
-
-  await expect(issuePanel.locator('.unresolved-issue-list')).toContainText('No unresolved issues.');
-  await expect(issuePanel.locator('.resolved-issue-list')).toContainText('Reviewed both source documents.');
-  await expect(issuePanel.locator('.resolved-issue-list')).toContainText('The signed estimate supersedes the earlier unsigned form.');
-  await expect(issuePanel.locator('.resolved-issue-list')).toContainText('Resolved by Test Reviewer');
-  await expect(issuePanel.locator('.resolved-issue-list time')).toHaveAttribute('datetime', '2026-12-02T12:00:00Z');
   await expect(page.locator('.unresolved-section')).toContainText('Independent verification is unavailable.');
   await expect(page.getByRole('button', { name: 'Approve' })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Reject' })).toBeDisabled();
-  expect(resolutions).toHaveLength(1);
-  expect(resolutions[0].resolution_basis).toContain('signed estimate');
   expect(decisions).toEqual([]);
 });
 

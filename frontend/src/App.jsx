@@ -273,93 +273,6 @@ function ReviewerDecisionSummary({ decision }) {
   </aside>;
 }
 
-function ClaimIssueResolutionPanel({ claim, authEnabled, authRole, busy, onResolve }) {
-  const [drafts, setDrafts] = useState({});
-  const unresolvedIssues = Array.isArray(claim.issues)
-    ? claim.issues.filter((issue) => typeof issue === 'string') : [];
-  const resolvedIssues = Array.isArray(claim.issue_history)
-    ? claim.issue_history.filter((item) => item?.status === 'resolved') : [];
-  const canResolve = !authEnabled || ['reviewer', 'admin'].includes(authRole);
-
-  function updateDraft(issue, key, value) {
-    setDrafts((current) => ({
-      ...current,
-      [issue]: { ...(current[issue] || {}), [key]: value },
-    }));
-  }
-
-  async function submitResolution(event, issue) {
-    event.preventDefault();
-    const draft = drafts[issue] || {};
-    const resolved = await onResolve(issue, draft.note || '', draft.basis || '');
-    if (resolved) {
-      setDrafts((current) => {
-        const next = { ...current };
-        delete next[issue];
-        return next;
-      });
-    }
-  }
-
-  return <section className="issue-resolution-panel" aria-labelledby="issue-resolution-title">
-    <div className="issue-resolution-heading">
-      <div>
-        <h3 id="issue-resolution-title">Issue resolution</h3>
-        <p>Issues remain open until an authorized reviewer records a resolution. Final decisions stay separate.</p>
-      </div>
-      {unresolvedIssues.length > 0 && <span className="issue-count">{unresolvedIssues.length} unresolved</span>}
-    </div>
-    <section className="issue-list unresolved-issue-list" aria-labelledby="unresolved-issue-title">
-      <h4 id="unresolved-issue-title">Unresolved issues</h4>
-      {unresolvedIssues.length ? unresolvedIssues.map((issue, index) => {
-        const draft = drafts[issue] || {};
-        const factualConflict = /\b(conflict(?:ing|s)?|contradict(?:ion|ory|ions)?|disagree(?:ment|s|d)?|mismatch(?:es)?|discrepanc(?:y|ies))\b/i.test(issue);
-        const noteId = `resolution-note-${claim.id}-${index}`;
-        const basisId = `resolution-basis-${claim.id}-${index}`;
-        return <article className="issue-record" key={`${issue}-${index}`}>
-          <b>{issue}</b>
-          {canResolve ? <form onSubmit={(event) => submitResolution(event, issue)}>
-            <label htmlFor={noteId}>Resolution note (required)</label>
-            <textarea
-              id={noteId}
-              required
-              minLength={3}
-              maxLength={4000}
-              value={draft.note || ''}
-              onChange={(event) => updateDraft(issue, 'note', event.target.value)}
-              placeholder="Explain what was reviewed and why this issue is resolved."
-            />
-            {factualConflict && <>
-              <label htmlFor={basisId}>Factual resolution basis (required)</label>
-              <textarea
-                id={basisId}
-                required
-                minLength={3}
-                maxLength={4000}
-                value={draft.basis || ''}
-                onChange={(event) => updateDraft(issue, 'basis', event.target.value)}
-                placeholder="Record the evidence or rationale used to resolve the conflict."
-              />
-            </>}
-            <button className="secondary resolve-issue-button" type="submit" disabled={busy}>
-              Record resolution
-            </button>
-          </form> : <p className="issue-permission-note">A reviewer or administrator must resolve this issue.</p>}
-        </article>;
-      }) : <p className="issue-empty">No unresolved issues.</p>}
-    </section>
-    <section className="issue-list resolved-issue-list" aria-labelledby="resolved-issue-title">
-      <h4 id="resolved-issue-title">Resolved issue history</h4>
-      {resolvedIssues.length ? resolvedIssues.map((item) => <article className="issue-record resolved" key={item.issue_id || `${item.issue}-${item.resolved_at}`}>
-        <b>{item.issue || 'Issue text unavailable'}</b>
-        <p>{item.resolution_note || 'No resolution note recorded.'}</p>
-        {item.resolution_basis && <p><strong>Basis:</strong> {item.resolution_basis}</p>}
-        <small>Resolved by {item.resolved_by || 'reviewer unavailable'} · <time dateTime={item.resolved_at || undefined}>{when(item.resolved_at)}</time></small>
-      </article>) : <p className="issue-empty">No resolved issues recorded.</p>}
-    </section>
-  </section>;
-}
-
 function RecommendationCard({ recommendation, reviewerDecision }) {
   if (!recommendation || typeof recommendation !== 'object') {
     return <section className="recommendation-card needs_human_review">
@@ -531,7 +444,20 @@ function JsonValue({ value }) {
 
 function JsonViewer({ value }) {
   const [copyStatus, setCopyStatus] = useState('');
-  const formatted = useMemo(() => JSON.stringify(value, null, 2), [value]);
+  const formatted = useMemo(() => {
+    let structured = value;
+    if (typeof value === 'string') {
+      try {
+        structured = JSON.parse(value);
+      } catch {
+        structured = { format_error: 'Stored model output is not valid JSON.', raw_output: value };
+      }
+    }
+    if (structured === null || typeof structured !== 'object' || Array.isArray(structured)) {
+      structured = { format_error: 'Expected a JSON object.', raw_output: structured };
+    }
+    return JSON.stringify(structured, null, 2);
+  }, [value]);
 
   async function copyJson() {
     try {
@@ -544,7 +470,7 @@ function JsonViewer({ value }) {
   }
 
   return <section className="json-viewer" aria-label="Extracted JSON">
-    <div className="json-toolbar"><div><b>Structured extraction</b><small>Validated model output · formatted JSON</small></div><button className="secondary copy-json" onClick={copyJson} aria-label="Copy JSON">{copyStatus === 'Copied JSON' ? <CheckCircle2 size={15} /> : <Copy size={15} />} {copyStatus === 'Copied JSON' ? 'Copied' : 'Copy JSON'}</button></div>
+    <div className="json-toolbar"><div><b>Structured extraction</b><small>JSON object · formatted for display</small></div><button className="secondary copy-json" onClick={copyJson} aria-label="Copy JSON">{copyStatus === 'Copied JSON' ? <CheckCircle2 size={15} /> : <Copy size={15} />} {copyStatus === 'Copied JSON' ? 'Copied' : 'Copy JSON'}</button></div>
     {copyStatus && <span className={`copy-status ${copyStatus === 'Copied JSON' ? 'success' : 'error'}`} role="status">{copyStatus}</span>}
     <pre className="json"><code><JsonValue value={formatted} /></code></pre>
   </section>;
@@ -837,36 +763,6 @@ export default function App() {
     finally { setBusy(false); }
   }
 
-  async function resolveIssue(issue, resolutionNote, resolutionBasis) {
-    if (!selected) return false;
-    const selectionVersionAtStart = selectionVersion.current;
-    const reviewer = authEnabled
-      ? authRole
-      : window.prompt('Reviewer name for this local demo (this is not authentication):');
-    if (!reviewer?.trim()) return false;
-    setBusy(true);
-    try {
-      const { data } = await api.post(
-        `/claims/${selected.id}/issues/resolve`,
-        {
-          issue,
-          resolution_note: resolutionNote,
-          resolution_basis: resolutionBasis || undefined,
-        },
-        { headers: { 'X-Actor': reviewer.trim() } },
-      );
-      if (selectionVersion.current === selectionVersionAtStart) setSelected(data);
-      setMessage('Issue resolution recorded. Any remaining issues still block final approval or rejection.');
-      await refreshSelected();
-      return true;
-    } catch (error) {
-      setMessage(error.response?.data?.detail || 'Issue resolution was not recorded.');
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  }
-
   const recommendationUnresolvedIssues = Array.isArray(selected?.final_recommendation?.unresolved_issues)
     ? selected.final_recommendation.unresolved_issues : [];
   const recommendationOutcome = selected?.final_recommendation?.outcome
@@ -1067,13 +963,6 @@ export default function App() {
             </form> : <div className="detail-content">
               <div className="detail-grid"><Info label="Claimant" value={selected.claimant_name || 'Not provided'} /><Info label="Policy number" value={selected.policy_number || 'Not provided'} /><Info label="Incident date" value={selected.incident_date || 'Not provided'} /><Info label="Claim amount" value={money(selected.claim_amount)} /></div>
               <div className="description">{selected.incident_description || 'No incident description provided.'}</div>
-              <ClaimIssueResolutionPanel
-                claim={selected}
-                authEnabled={authEnabled}
-                authRole={authRole}
-                busy={busy}
-                onResolve={resolveIssue}
-              />
               <div className="section-title">Claim processing timeline</div><WorkflowTimeline claim={selected} />
               <div className="section-title">Supporting documents</div>
               <div className="dropzone" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); stageFiles(event.dataTransfer.files); }}>

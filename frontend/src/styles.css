@@ -235,23 +235,4 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .claim-form .file-picker input[type=file]{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;opacity:0;cursor:pointer}
 .submission-progress{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin:12px 0;color:#9eafc4;font-size:11px}
 .submission-progress .progress{flex-basis:100%;width:100%;margin:0}
-.issue-resolution-panel{display:grid;gap:12px;margin-top:12px;padding:13px;border:1px solid #6a522c;border-radius:9px;background:#1f1b18}
-.issue-resolution-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
-.issue-resolution-heading h3,.issue-list h4{margin:0;color:#ffe0a2;font:700 12px Manrope}
-.issue-resolution-heading p,.issue-permission-note,.issue-empty{margin:5px 0 0;color:#c5b99f;font-size:10px;line-height:1.5}
-.issue-count{flex:0 0 auto;padding:5px 8px;border-radius:5px;background:#49381d;color:#ffe0a2;font-size:9px;font-weight:700}
-.issue-list{display:grid;gap:8px}
-.issue-list h4{font-size:10px}
-.issue-record{display:grid;gap:8px;padding:10px;border:1px solid #493c2c;border-radius:7px;background:#171716}
-.issue-record>b{color:#f2e7d5;font-size:10px;line-height:1.5;overflow-wrap:anywhere}
-.issue-record form{display:grid;gap:6px}
-.issue-record label{color:#d8c8ad;font-size:9px;font-weight:600}
-.issue-record textarea{width:100%;min-height:62px;resize:vertical;border:1px solid #5a4a35;border-radius:6px;background:#101316;color:#f1eee8;padding:8px;font:10px 'DM Sans';line-height:1.5}
-.issue-record textarea:focus{outline:2px solid #d5ab62;outline-offset:1px}
-.resolve-issue-button{justify-self:start}
-.issue-record.resolved{border-color:#355344;background:#14201b}
-.issue-record.resolved>b{color:#d7efdf}
-.issue-record.resolved p{margin:0;color:#d0dfd3;font-size:10px;line-height:1.5;overflow-wrap:anywhere}
-.issue-record.resolved small{color:#9db6a4;font-size:9px}
 .decision-blocked{padding:9px 10px;border:1px solid #6a522c;border-radius:7px;background:#382d1c;color:#ffe0a2!important}
-@media(max-width:600px){.issue-resolution-heading{flex-direction:column}.issue-record textarea{min-height:72px}}
