@@ -29,3 +29,7 @@ playwright-report/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Uploaded claim documents - never commit
+backend/uploads/*
+!backend/uploads/.gitkeep

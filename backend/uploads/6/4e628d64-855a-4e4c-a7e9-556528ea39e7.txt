@@ -1,6 +1,0 @@
-Claimant: Rahul Sharma
-Policy Number: MOT-2026-458921
-Vehicle: Hyundai i20
-Registration: PB 10 AB 4521
-Incident Date: 18-11-2026
-Claim Amount: INR 45,000

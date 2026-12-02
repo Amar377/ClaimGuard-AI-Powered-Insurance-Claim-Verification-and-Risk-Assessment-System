@@ -13,6 +13,7 @@ from app.db.session import Base, get_db
 from app.main import app
 from app.models.entities import (
     AuditEvent,
+    Claim,
     ModelRun,
     ModelRunCostReconciliation,
 )
@@ -182,13 +183,13 @@ def test_active_provider_order_excludes_openai(monkeypatch):
     monkeypatch.setattr(settings, 'groq_api_key', 'test-groq')
     monkeypatch.setattr(settings, 'gemini_api_key', 'test-gemini')
     monkeypatch.setattr(settings, 'openrouter_api_key', 'test-openrouter')
-    monkeypatch.setattr(settings, 'groq_model', 'groq-model')
-    monkeypatch.setattr(settings, 'gemini_model', 'gemini-model')
-    monkeypatch.setattr(settings, 'openrouter_model', 'router-model')
+    monkeypatch.setattr(settings, 'groq_model', 'openai/gpt-oss-120b')
+    monkeypatch.setattr(settings, 'gemini_model', 'gemini-3.5-flash-lite')
+    monkeypatch.setattr(settings, 'openrouter_model', 'openai/gpt-oss-120b')
     assert LLMGateway().available() == [
-        ('groq', 'groq-model'),
-        ('gemini', 'gemini-model'),
-        ('openrouter', 'router-model'),
+        ('groq', 'openai/gpt-oss-120b'),
+        ('gemini', 'gemini-3.5-flash-lite'),
+        ('openrouter', 'openai/gpt-oss-120b'),
     ]
 
 
@@ -290,6 +291,106 @@ def test_reconciliation_is_separate_and_does_not_rewrite_original_run(monkeypatc
         assert db.query(AuditEvent).filter_by(event_type='model_run_cost_reconciled').count() == 1
         assert db.query(ModelRunCostReconciliation).count() == 1
         assert budget_liabilities(db, DECEMBER_START)['historical'] == []
+    finally:
+        app.dependency_overrides.clear()
+        db.close()
+        engine.dispose()
+
+
+def test_claim_ai_usage_reports_stage_costs_failed_runs_and_reconciliation():
+    engine, db = _session()
+    claim = Claim(id=41, claimant_name='Usage test claimant', status='under_review')
+    runs = [
+        ModelRun(
+            id='claim-extraction-success', claim_id='41', provider='groq',
+            model='active-model', stage='extraction', input_tokens=100,
+            output_tokens=25, usage_status='provider_reported',
+            estimated_cost_usd=0.001, cost_status='configured_estimate',
+            success=True, error='',
+        ),
+        ModelRun(
+            id='claim-extraction-failure', claim_id='41', provider='groq',
+            model='active-model', stage='extraction', input_tokens=80,
+            output_tokens=20, usage_status='estimated',
+            estimated_cost_usd=0.0005, cost_status='configured_estimate',
+            success=False, error='RateLimitError',
+        ),
+        ModelRun(
+            id='claim-verification-success', claim_id='41', provider='gemini',
+            model='verification-model', stage='verification', input_tokens=90,
+            output_tokens=15, usage_status='provider_reported',
+            estimated_cost_usd=0.002, cost_status='configured_estimate',
+            success=True, error='',
+        ),
+        ModelRun(
+            id='claim-verification-unknown', claim_id='41', provider='gemini',
+            model='verification-model', stage='verification', input_tokens=0,
+            output_tokens=0, usage_status='unavailable',
+            estimated_cost_usd=None, cost_status='unavailable',
+            success=False, error='ProviderTimeout',
+        ),
+        ModelRun(
+            id='unrelated-connection-test', claim_id=None, provider='groq',
+            model='active-model', stage='provider_connection_test',
+            input_tokens=0, output_tokens=0, usage_status='unavailable',
+            estimated_cost_usd=None, cost_status='unavailable',
+            success=True, error='',
+        ),
+    ]
+    db.add_all([claim, *runs])
+    db.commit()
+
+    def override_get_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        client = TestClient(app)
+        response = client.get('/api/claims/41/ai-usage')
+        assert response.status_code == 200, response.text
+        usage = response.json()
+        assert [run['id'] for run in usage['executions']] == [
+            'claim-extraction-failure',
+            'claim-extraction-success',
+            'claim-verification-success',
+            'claim-verification-unknown',
+        ]
+        assert usage['stages']['extraction']['total_cost_usd'] == 0.0015
+        assert usage['stages']['extraction']['cost_complete'] is True
+        assert usage['stages']['verification']['total_cost_usd'] is None
+        assert usage['stages']['verification']['known_cost_subtotal_usd'] == 0.002
+        assert usage['analysis_total']['total_cost_usd'] is None
+        assert usage['analysis_total']['unknown_cost_attempts'] == 1
+        failed_estimate = next(run for run in usage['executions'] if run['id'] == 'claim-extraction-failure')
+        assert failed_estimate['execution_status'] == 'failed'
+        assert failed_estimate['cost_label'] == 'Estimated API cost'
+        assert failed_estimate['usage_status'] == 'estimated'
+        unknown = next(run for run in usage['executions'] if run['id'] == 'claim-verification-unknown')
+        assert unknown['cost_usd'] is None
+        assert unknown['execution_status'] == 'failed'
+        assert all(run['id'] != 'unrelated-connection-test' for run in usage['executions'])
+
+        db.add(ModelRunCostReconciliation(
+            model_run_id='claim-verification-unknown',
+            resolution='verified_no_charge',
+            resolved_cost_usd=0,
+            evidence_reference='provider account confirms no charge',
+            actor='budget-admin',
+        ))
+        db.commit()
+        reconciled = client.get('/api/claims/41/ai-usage').json()
+        assert reconciled['analysis_total']['cost_complete'] is True
+        assert reconciled['analysis_total']['total_cost_usd'] == 0.0035
+        verification = reconciled['stages']['verification']
+        assert verification['total_cost_usd'] == 0.002
+        reconciled_run = next(
+            run for run in reconciled['executions']
+            if run['id'] == 'claim-verification-unknown'
+        )
+        assert reconciled_run['cost_usd'] == 0
+        assert reconciled_run['cost_label'] == 'Verified no charge'
+
+        assert client.get('/api/claims/999/ai-usage').status_code == 404
     finally:
         app.dependency_overrides.clear()
         db.close()

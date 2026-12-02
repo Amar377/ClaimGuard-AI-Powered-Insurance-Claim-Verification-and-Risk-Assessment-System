@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 import logging
 import mimetypes
 import uuid
@@ -9,6 +10,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 from sqlalchemy import desc, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -23,12 +25,20 @@ from app.models.entities import (
     InsurancePolicy,
     ModelRun,
     ModelRunCostReconciliation,
+    AIProviderConfiguration,
 )
 from app.schemas.budget import ModelRunCostReconciliationRequest
-from app.schemas.claim import ClaimCreate, ClaimOut, ClaimUpdate, ReviewDecision
+from app.schemas.claim import ClaimCreate, ClaimOut, ClaimUpdate, IssueResolutionRequest, ReviewDecision
 from app.services.audit import audit
 from app.services.ai_budget import budget_liabilities, budget_metrics
-from app.services.claim_workflow import BudgetAnalysisBusy, analyze_claim
+from app.services.claim_assessment import build_recommendation
+from app.services.claim_issues import (
+    is_factual_conflict,
+    resolve_claim_issue,
+    resolved_issue_texts,
+)
+from app.services.claim_workflow import BudgetAnalysisBusy, analyze_claim, has_recognizable_claim_evidence
+from app.services.document_classifier import classify_document
 
 router = APIRouter(dependencies=[Depends(current_user)])
 logger = logging.getLogger(__name__)
@@ -63,7 +73,13 @@ def _valid_file(ext: str, data: bytes) -> bool:
         except (zipfile.BadZipFile, OSError):
             return False
     if ext == '.txt':
-        return b'\x00' not in data and bool(data)
+        if b'\x00' in data:
+            return False
+        try:
+            data.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            return False
+        return bool(data)
     return False
 
 
@@ -91,14 +107,19 @@ def _ocr_image(image_data: bytes) -> str:
 def _extract_document(data: bytes, ext: str) -> tuple[str, str, str]:
     try:
         if ext == '.txt':
-            return data.decode('utf-8-sig'), 'extracted', ''
+            value = data.decode('utf-8-sig')
+            return value, ('extracted' if value.strip() else 'empty'), (
+                '' if value.strip() else 'Document contains no readable text.'
+            )
         if ext == '.docx':
             from docx import Document
             document = Document(io.BytesIO(data))
             paragraphs = [p.text for p in document.paragraphs]
             table_cells = [cell.text for table in document.tables for row in table.rows for cell in row.cells]
             value = '\n'.join(paragraphs + table_cells)
-            return value, ('extracted' if value.strip() else 'empty'), ''
+            return value, ('extracted' if value.strip() else 'empty'), (
+                '' if value.strip() else 'Document contains no readable text.'
+            )
         if ext in {'.png', '.jpg', '.jpeg'}:
             try:
                 value = _ocr_image(data)
@@ -110,7 +131,12 @@ def _extract_document(data: bytes, ext: str) -> tuple[str, str, str]:
             reader = PdfReader(io.BytesIO(data))
             if len(reader.pages) > 200:
                 return '', 'failed', 'PDF exceeds the 200 page processing limit.'
-            value = '\n'.join(page.extract_text() or '' for page in reader.pages).strip()
+            page_texts = [page.extract_text() or '' for page in reader.pages]
+            value = '\n'.join(
+                f'[PAGE {index + 1}]\n{page_text}'
+                for index, page_text in enumerate(page_texts)
+                if page_text.strip()
+            ).strip()
             if value:
                 return value, 'extracted', ''
             try:
@@ -119,9 +145,11 @@ def _extract_document(data: bytes, ext: str) -> tuple[str, str, str]:
                 from PIL import Image
                 pages = []
                 pdf = fitz.open(stream=data, filetype='pdf')
-                for page in pdf:
+                for index, page in enumerate(pdf):
                     pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
-                    pages.append(pytesseract.image_to_string(Image.open(io.BytesIO(pix.tobytes('png')))))
+                    page_text = pytesseract.image_to_string(Image.open(io.BytesIO(pix.tobytes('png'))))
+                    if page_text.strip():
+                        pages.append(f'[PAGE {index + 1}]\n{page_text}')
                 value = '\n'.join(pages).strip()
                 return value, ('extracted' if value else 'empty'), ''
             except (ImportError, ModuleNotFoundError, OSError):
@@ -149,6 +177,8 @@ def _read_upload(file: UploadFile) -> tuple[bytes, str, str]:
             raise HTTPException(status_code=413, detail=f'File exceeds the {settings.max_upload_mb} MB limit.')
         chunks.append(chunk)
     data = b''.join(chunks)
+    if not data:
+        raise HTTPException(status_code=422, detail='Uploaded document is empty.')
     if not _valid_file(ext, data):
         raise HTTPException(status_code=415, detail='File extension and content do not match a supported document type.')
     return data, name, ext
@@ -170,6 +200,9 @@ def _save_upload(claim: Claim, file: UploadFile, db: Session, who: str, commit: 
     destination = folder / stored_name
     relative_path = f'{claim.id}/{stored_name}'
     extracted, extraction_status, extraction_error = _extract_document(data, ext)
+    if extraction_status == 'extracted' and not has_recognizable_claim_evidence(extracted):
+        extraction_status = 'unrelated'
+        extraction_error = 'No recognizable insurance claim evidence was found. Human review is required.'
     destination.write_bytes(data)
     try:
         if claim.status in {'approved', 'rejected'}:
@@ -205,6 +238,10 @@ def _save_upload(claim: Claim, file: UploadFile, db: Session, who: str, commit: 
         'id': doc.id, 'filename': doc.filename, 'size_bytes': doc.size_bytes,
         'content_type': doc.content_type, 'characters_extracted': len(extracted),
         'extraction_status': extraction_status, 'extraction_error': extraction_error,
+        'document_type': doc.document_type,
+        'classification_confidence': doc.classification_confidence,
+        'classification_reason': doc.classification_reason,
+        'classification_status': doc.classification_status,
         'sha256': digest, '_stored_path': str(destination),
     }
 
@@ -293,6 +330,10 @@ def list_documents(claim_id: int, db: Session = Depends(get_db)):
         'size_bytes': d.size_bytes, 'sha256': d.sha256, 'created_at': d.created_at,
         'extraction_status': d.extraction_status, 'extraction_error': d.extraction_error,
         'characters_extracted': len(d.extracted_text or ''),
+        'document_type': d.document_type,
+        'classification_confidence': d.classification_confidence,
+        'classification_reason': d.classification_reason,
+        'classification_status': d.classification_status,
     } for d in claim.documents]
 
 
@@ -313,7 +354,7 @@ def get_document_file(claim_id: int, document_id: int, db: Session = Depends(get
 
 
 @router.post('/claims/{claim_id}/documents', status_code=201)
-def upload(claim_id: int, file: UploadFile = File(...), db: Session = Depends(get_db), who: str = Depends(actor)):
+async def upload(claim_id: int, file: UploadFile = File(...), db: Session = Depends(get_db), who: str = Depends(actor)):
     claim = get_claim(db, claim_id)
     if claim.status in {'approved', 'rejected'}:
         raise HTTPException(status_code=409, detail='Finalized claims cannot accept new documents.')
@@ -321,12 +362,20 @@ def upload(claim_id: int, file: UploadFile = File(...), db: Session = Depends(ge
         result = _save_upload(claim, file, db, who)
     except IntegrityError as exc:
         raise HTTPException(status_code=409, detail='This document is already attached to this claim.') from exc
+    document = db.get(ClaimDocument, result['id'])
+    await classify_document(db, document, who)
+    result.update({
+        'document_type': document.document_type,
+        'classification_confidence': document.classification_confidence,
+        'classification_reason': document.classification_reason,
+        'classification_status': document.classification_status,
+    })
     result.pop('_stored_path', None)
     return result
 
 
 @router.post('/claims/{claim_id}/documents/batch', status_code=201)
-def upload_batch(claim_id: int, files: list[UploadFile] = File(...), db: Session = Depends(get_db), who: str = Depends(actor)):
+async def upload_batch(claim_id: int, files: list[UploadFile] = File(...), db: Session = Depends(get_db), who: str = Depends(actor)):
     if not files or len(files) > 10:
         raise HTTPException(status_code=422, detail='Upload between 1 and 10 documents per request.')
     claim = get_claim(db, claim_id)
@@ -350,6 +399,15 @@ def upload_batch(claim_id: int, files: list[UploadFile] = File(...), db: Session
         for path in written_paths:
             path.unlink(missing_ok=True)
         raise
+    for result in results:
+        document = db.get(ClaimDocument, result['id'])
+        await classify_document(db, document, who)
+        result.update({
+            'document_type': document.document_type,
+            'classification_confidence': document.classification_confidence,
+            'classification_reason': document.classification_reason,
+            'classification_status': document.classification_status,
+        })
     return {'documents': results}
 
 
@@ -375,24 +433,34 @@ async def analyze(claim_id: int, db: Session = Depends(get_db), who: str = Depen
         db.rollback()
         raise HTTPException(status_code=409, detail='Claim status changed; reload it before starting analysis.')
     claim.status = 'processing'
-    audit(db, 'claim_analysis_started', 'orchestration', 'started', claim.id, who, {'previous_status': previous_status}, commit=False)
+    analysis_session_id = str(uuid.uuid4())
+    audit(db, 'claim_analysis_started', 'orchestration', 'started', claim.id, who, {
+        'previous_status': previous_status,
+        'analysis_session_id': analysis_session_id,
+    }, commit=False)
     db.commit()
     try:
-        return await analyze_claim(db, claim, who)
+        return await analyze_claim(db, claim, who, analysis_session_id=analysis_session_id)
     except BudgetAnalysisBusy as exc:
         db.rollback()
         claim = get_claim(db, claim_id)
         if claim.status == 'processing':
             claim.status = previous_status
             db.commit()
-        audit(db, 'analysis_blocked', 'budget', 'blocked', claim.id, who, {'reason': 'another_budgeted_analysis_running'})
+        audit(db, 'analysis_blocked', 'budget', 'blocked', claim.id, who, {
+            'reason': 'another_budgeted_analysis_running',
+            'analysis_session_id': analysis_session_id,
+        })
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         db.rollback()
         claim = get_claim(db, claim_id)
         claim.status = previous_status
         db.commit()
-        audit(db, 'analysis_blocked', 'orchestration', 'blocked', claim.id, who, {'reason': str(exc)[:300]})
+        audit(db, 'analysis_blocked', 'orchestration', 'blocked', claim.id, who, {
+            'reason': str(exc)[:300],
+            'analysis_session_id': analysis_session_id,
+        })
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         db.rollback()
@@ -400,7 +468,10 @@ async def analyze(claim_id: int, db: Session = Depends(get_db), who: str = Depen
         claim = get_claim(db, claim_id)
         claim.status = previous_status
         db.commit()
-        audit(db, 'analysis_failed', 'orchestration', 'error', claim.id, who, {'error_type': type(exc).__name__})
+        audit(db, 'analysis_failed', 'orchestration', 'error', claim.id, who, {
+            'error_type': type(exc).__name__,
+            'analysis_session_id': analysis_session_id,
+        })
         raise HTTPException(status_code=502, detail='Claim analysis failed safely. Check provider configuration and backend logs.') from exc
 
 
@@ -426,7 +497,18 @@ def decision(claim_id: int, body: ReviewDecision, db: Session = Depends(get_db),
     if claim.status in ('approved', 'rejected'):
         reject('decision_already_final', 'A final claim decision cannot be changed through this endpoint.', 409)
     if action in ('approve', 'reject'):
-        if claim.issues or claim.status != 'verified':
+        recommendation_issues = (
+            (claim.final_recommendation or {}).get('unresolved_issues')
+            if isinstance(claim.final_recommendation, dict) else None
+        )
+        recommendation_outcome = (
+            (claim.final_recommendation or {}).get('outcome')
+            or (claim.final_recommendation or {}).get('status')
+            if isinstance(claim.final_recommendation, dict) else None
+        )
+        if claim.issues or claim.status != 'verified' or (
+            isinstance(recommendation_issues, list) and recommendation_issues
+        ) or recommendation_outcome == 'needs_human_review':
             reject('unresolved_issues_or_unverified', 'Decision blocked: unresolved issues or claim is not in review.', 409)
         if body.confirm is not True:
             reject('missing_confirmation', 'Explicit reviewer confirmation is required.', 400)
@@ -447,6 +529,87 @@ def decision(claim_id: int, body: ReviewDecision, db: Session = Depends(get_db),
         db.rollback()
         raise
     return {'claim_id': claim.id, 'status': claim.status, 'decision': claim.decision, 'saved': True}
+
+
+@router.post('/claims/{claim_id}/issues/resolve', response_model=ClaimOut)
+def resolve_issue(
+    claim_id: int,
+    body: IssueResolutionRequest,
+    db: Session = Depends(get_db),
+    who: str = Depends(actor),
+    reviewer: dict = Depends(current_user),
+):
+    def reject(reason: str, detail: str, status_code: int):
+        audit(db, 'reviewer_issue_resolution_attempt', 'authorization', 'rejected', claim_id, who, {
+            'reason': reason,
+            'actor_role': reviewer.get('role', 'unknown'),
+        })
+        raise HTTPException(status_code=status_code, detail=detail)
+
+    if reviewer.get('role') not in {'reviewer', 'admin'}:
+        reject('insufficient_role', 'Reviewer role required to resolve claim issues.', 403)
+    if not settings.auth_enabled and who == 'claims-operator':
+        reject('named_reviewer_required', 'A named reviewer identity is required in local development.', 403)
+
+    claim = db.query(Claim).filter_by(id=claim_id).with_for_update().first()
+    if claim is None:
+        raise HTTPException(status_code=404, detail='Claim not found')
+    if claim.status in {'approved', 'rejected'}:
+        reject('decision_already_final', 'Issues on a finalized claim cannot be changed.', 409)
+    if claim.status == 'processing':
+        reject('analysis_in_progress', 'Issues cannot be resolved while claim analysis is running.', 409)
+    if not body.resolution_note.strip():
+        reject('missing_resolution_note', 'A resolution note is required.', 422)
+    if is_factual_conflict(body.issue) and not (body.resolution_basis or '').strip():
+        reject('missing_resolution_basis', 'A resolution basis is required for factual conflicts.', 422)
+
+    try:
+        record = resolve_claim_issue(
+            claim,
+            body.issue,
+            body.resolution_note,
+            body.resolution_basis,
+            who,
+        )
+    except ValueError as exc:
+        reject('issue_not_unresolved', str(exc), 409)
+
+    claim.final_recommendation = build_recommendation(
+        claim.policy_validation or {},
+        claim.fraud_assessment or {},
+        claim.issues or [],
+        extracted_data=claim.extracted_data or {},
+        verification=claim.verification or {},
+        documents=claim.documents,
+        resolved_issues=resolved_issue_texts(claim),
+    )
+    recommendation_issues = claim.final_recommendation.get('unresolved_issues') or []
+    recommendation_outcome = claim.final_recommendation.get('outcome')
+    verification = claim.verification or {}
+    if (
+        not claim.issues
+        and not recommendation_issues
+        and recommendation_outcome != 'needs_human_review'
+        and verification.get('overall_status') == 'verified'
+        and verification.get('agrees') is True
+    ):
+        claim.status = 'verified'
+    else:
+        claim.status = 'under_review'
+
+    try:
+        audit(db, 'reviewer_issue_resolved', 'authorization', 'success', claim.id, who, {
+            'issue_id': record['issue_id'],
+            'issue': record['issue'],
+            'resolution_note': record['resolution_note'],
+            'resolution_basis': record['resolution_basis'],
+        }, commit=False)
+        db.commit()
+        db.refresh(claim)
+    except Exception:
+        db.rollback()
+        raise
+    return claim
 
 
 @router.get('/claims/{claim_id}/audit')
@@ -591,27 +754,170 @@ def recent_activity(db: Session = Depends(get_db), limit: int = 20):
 @router.get('/model-runs')
 def model_runs(db: Session = Depends(get_db), limit: int = 100):
     runs = db.query(ModelRun).order_by(desc(ModelRun.created_at)).limit(max(1, min(limit, 500))).all()
-    return [{
+    reconciliations = {
+        row.model_run_id: row
+        for row in db.query(ModelRunCostReconciliation).filter(
+            ModelRunCostReconciliation.model_run_id.in_([run.id for run in runs])
+        ).all()
+    } if runs else {}
+    return [_serialize_model_run(run, reconciliations.get(run.id)) for run in runs]
+
+
+def _serialize_model_run(run: ModelRun, reconciliation: ModelRunCostReconciliation | None = None):
+    estimated_cost = (
+        run.estimated_cost_usd
+        if run.cost_status == 'configured_estimate' and run.estimated_cost_usd is not None
+        else None
+    )
+    if reconciliation is not None:
+        cost_usd = reconciliation.resolved_cost_usd
+        cost_source = 'reconciled'
+        cost_label = (
+            'Verified no charge'
+            if reconciliation.resolution == 'verified_no_charge'
+            else 'Verified provider cost'
+        )
+    elif estimated_cost is not None:
+        cost_usd = estimated_cost
+        cost_source = 'estimate'
+        cost_label = 'Estimated API cost'
+    else:
+        cost_usd = None
+        cost_source = 'unavailable'
+        cost_label = 'Cost unavailable'
+    execution_status = (
+        'success' if run.success
+        else 'pending' if run.error == 'provider_request_pending'
+        else 'failed'
+    )
+    return {
         'id': run.id,
         'claim_id': run.claim_id,
+        'analysis_session_id': run.analysis_session_id,
         'provider': run.provider,
         'model': run.model,
         'stage': run.stage,
         'input_tokens': run.input_tokens,
         'output_tokens': run.output_tokens,
         'usage_status': run.usage_status,
-        'estimated_cost_usd': (
-            run.estimated_cost_usd
-            if run.cost_status == 'configured_estimate' and run.estimated_cost_usd is not None
-            else None
-        ),
+        'estimated_cost_usd': estimated_cost,
+        'cost_usd': cost_usd,
+        'cost_source': cost_source,
+        'cost_label': cost_label,
         'cost_status': run.cost_status,
         'latency_ms': run.latency_ms,
         'success': run.success,
+        'execution_status': execution_status,
         'error': run.error,
         'created_at': run.created_at,
         'budget_period_id': run.budget_period_id,
-    } for run in runs]
+    }
+
+
+def _claim_cost_summary(executions: list[dict]):
+    known_cost = sum(
+        execution['cost_usd']
+        for execution in executions
+        if execution['cost_usd'] is not None
+    )
+    unknown_cost_attempts = sum(execution['cost_usd'] is None for execution in executions)
+    cost_complete = unknown_cost_attempts == 0
+    return {
+        'execution_count': len(executions),
+        'cost_complete': cost_complete,
+        'total_cost_usd': known_cost if cost_complete else None,
+        'known_cost_subtotal_usd': known_cost,
+        'unknown_cost_attempts': unknown_cost_attempts,
+    }
+
+
+def _claim_stage_summaries(executions: list[dict]):
+    grouped = {'extraction': [], 'verification': []}
+    for execution in executions:
+        grouped.setdefault(execution['stage'], []).append(execution)
+    return {
+        stage: _claim_cost_summary(stage_runs)
+        for stage, stage_runs in grouped.items()
+    }
+
+
+@router.get('/claims/{claim_id}/ai-usage')
+def claim_ai_usage(
+    claim_id: int,
+    analysis_session_id: str | None = None,
+    db: Session = Depends(get_db),
+):
+    get_claim(db, claim_id)
+    runs = db.query(ModelRun).filter(
+        ModelRun.claim_id == str(claim_id)
+    ).order_by(ModelRun.created_at, ModelRun.id).all()
+    reconciliations = {
+        row.model_run_id: row
+        for row in db.query(ModelRunCostReconciliation).filter(
+            ModelRunCostReconciliation.model_run_id.in_([run.id for run in runs])
+        ).all()
+    } if runs else {}
+    executions = [
+        _serialize_model_run(run, reconciliations.get(run.id))
+        for run in runs
+    ]
+    session_groups: dict[str | None, list[dict]] = {}
+    session_started_at = {}
+    for execution in executions:
+        session_id = execution['analysis_session_id']
+        session_groups.setdefault(session_id, []).append(execution)
+    started_events = db.query(AuditEvent).filter(
+        AuditEvent.claim_id == str(claim_id),
+        AuditEvent.event_type == 'claim_analysis_started',
+    ).order_by(AuditEvent.created_at).all()
+    for event in started_events:
+        session_id = (event.details or {}).get('analysis_session_id')
+        if session_id:
+            session_groups.setdefault(session_id, [])
+            session_started_at[session_id] = event.created_at
+    session_summaries = []
+    for session_id, session_executions in session_groups.items():
+        stage_summaries = _claim_stage_summaries(session_executions)
+        session_summaries.append({
+            'analysis_session_id': session_id,
+            'started_at': session_started_at.get(
+                session_id,
+                session_executions[0]['created_at'] if session_executions else None,
+            ),
+            'executions': session_executions,
+            'stages': stage_summaries,
+            'analysis_total': _claim_cost_summary(session_executions),
+        })
+    session_summaries.sort(key=lambda item: str(item['started_at'] or ''))
+
+    lifetime_stages = _claim_stage_summaries(executions)
+    selected_session = next(
+        (
+            session for session in session_summaries
+            if session['analysis_session_id'] == analysis_session_id
+        ),
+        None,
+    ) if analysis_session_id is not None else None
+    visible_sessions = (
+        [selected_session] if selected_session is not None
+        else [] if analysis_session_id is not None
+        else session_summaries
+    )
+    return {
+        'claim_id': str(claim_id),
+        'analysis_session_id': analysis_session_id,
+        'executions': (
+            selected_session['executions']
+            if selected_session is not None
+            else [] if analysis_session_id is not None
+            else executions
+        ),
+        'stages': lifetime_stages,
+        'analysis_total': _claim_cost_summary(executions),
+        'analysis_sessions': visible_sessions,
+        'selected_session_stages': selected_session['stages'] if selected_session else None,
+        'selected_session_total': selected_session['analysis_total'] if selected_session else None,
+    }
 
 
 @router.get('/budget/liabilities')
@@ -671,7 +977,245 @@ def reconcile_model_run_cost(
     }
 
 
+class AIConfigurationRequest(BaseModel):
+    provider: str
+    model: str
+    routing_mode: str
+
+
+class AIConnectionTestRequest(BaseModel):
+    provider: str
+    model: str
+
+
+@router.get('/ai/providers')
+def ai_providers(db: Session = Depends(get_db)):
+    from app.services.llm_gateway import LLMGateway, SUPPORTED_MODELS
+    gateway = LLMGateway()
+    config = db.get(AIProviderConfiguration, 1)
+    routing_mode, provider, model = gateway.routing_config(db)
+    providers = []
+    for name in ('groq', 'gemini', 'openrouter'):
+        key = getattr(settings, f'{name}_api_key')
+        providers.append({
+            'provider': name,
+            'configured': bool(key.strip()),
+            'models': list(SUPPORTED_MODELS[name]),
+            'connected': None,
+        })
+    return {
+        'providers': providers,
+        'selected': {'provider': provider, 'model': model, 'routing_mode': routing_mode},
+        'supported_providers': ['groq', 'gemini', 'openrouter'],
+        'updated_by': config.updated_by if config else 'system',
+        'updated_at': config.updated_at if config else None,
+    }
+
+
+@router.put('/ai/configuration')
+def save_ai_configuration(
+    body: AIConfigurationRequest,
+    db: Session = Depends(get_db),
+    who: str = Depends(actor),
+    user: dict = Depends(current_user),
+):
+    if settings.auth_enabled and user.get('role') != 'admin':
+        raise HTTPException(status_code=403, detail='Admin role required for this action.')
+    from app.services.llm_gateway import ProviderError, validate_provider_model
+    try:
+        validate_provider_model(body.provider, body.model)
+    except ProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if body.routing_mode not in {'manual', 'automatic'}:
+        raise HTTPException(status_code=422, detail='Routing mode must be manual or automatic.')
+    key = getattr(settings, f'{body.provider}_api_key')
+    if not key.strip():
+        raise HTTPException(status_code=422, detail=f'{body.provider.title()} is not configured. Add its backend API key first.')
+    values = {
+        'id': 1,
+        'provider': body.provider,
+        'model': body.model,
+        'routing_mode': body.routing_mode,
+        'updated_by': who,
+    }
+    dialect = db.get_bind().dialect.name
+    if dialect == 'postgresql':
+        from sqlalchemy.dialects.postgresql import insert
+    elif dialect == 'sqlite':
+        from sqlalchemy.dialects.sqlite import insert
+    else:
+        raise HTTPException(status_code=500, detail='AI configuration persistence is unsupported for this database.')
+    statement = insert(AIProviderConfiguration).values(**values).on_conflict_do_update(
+        index_elements=[AIProviderConfiguration.id],
+        set_={
+            'provider': body.provider,
+            'model': body.model,
+            'routing_mode': body.routing_mode,
+            'updated_by': who,
+            'updated_at': func.now(),
+        },
+    )
+    db.execute(statement)
+    db.commit()
+    config = db.get(AIProviderConfiguration, 1)
+    if config is None:
+        raise RuntimeError('AI configuration upsert completed without a persisted row.')
+    db.refresh(config)
+    audit(db, 'ai_provider_configuration_updated', 'configuration', 'success', None, who, {
+        'provider': body.provider,
+        'model': body.model,
+        'routing_mode': body.routing_mode,
+    })
+    return {
+        'provider': config.provider,
+        'model': config.model,
+        'routing_mode': config.routing_mode,
+        'updated_by': config.updated_by,
+        'updated_at': config.updated_at,
+    }
+
+
+@router.post('/ai/test-connection')
+async def test_ai_connection(
+    body: AIConnectionTestRequest,
+    db: Session = Depends(get_db),
+    who: str = Depends(actor),
+    user: dict = Depends(current_user),
+):
+    if settings.auth_enabled and user.get('role') != 'admin':
+        raise HTTPException(status_code=403, detail='Admin role required for this action.')
+    import httpx
+    import asyncio
+    from app.services.llm_gateway import (
+        LLMGateway,
+        ProviderError,
+        ProviderNetworkError,
+        ProviderResponseError,
+        ProviderTimeoutError,
+        validate_provider_model,
+    )
+    from app.services.claim_workflow import reserve_model_run, record_run
+
+    try:
+        validate_provider_model(body.provider, body.model)
+    except ProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    key = getattr(settings, f'{body.provider}_api_key')
+    if not key.strip():
+        raise HTTPException(status_code=422, detail=f'{body.provider.title()} is not configured in the backend environment.')
+
+    attempt_id = None
+    try:
+        attempt_id = reserve_model_run(
+            db, None, 'provider_connection_test', body.provider, body.model,
+            16, 32,
+        )
+        gateway = LLMGateway()
+        result = await gateway._call(
+            body.provider,
+            body.model,
+            'Return valid JSON only.',
+            'Return exactly this JSON object: {"status":"ok"}.',
+            32,
+        )
+        try:
+            response_body = json.loads(result.text)
+        except json.JSONDecodeError as exc:
+            raise ProviderResponseError(
+                f'{body.provider.title()} returned an invalid connection-test response.'
+            ) from exc
+        if not isinstance(response_body, dict) or response_body.get('status') != 'ok':
+            raise ProviderResponseError(
+                f'{body.provider.title()} did not return the expected connection-test response.'
+            )
+        result.attempt_id = attempt_id
+        record_run(db, None, 'provider_connection_test', result, True)
+        audit(db, 'ai_provider_connection_test', 'configuration', 'success', None, who, {
+            'provider': body.provider,
+            'model': body.model,
+            'stage': 'provider_connection_test',
+            'execution_status': 'success',
+        })
+        return {
+            'success': True,
+            'status': 'connected',
+            'provider': body.provider,
+            'model': body.model,
+            'message': 'Connection successful.',
+        }
+    except ProviderError as exc:
+        _record_connection_test_failure(
+            db, who, body.provider, body.model, attempt_id, exc.category, exc.http_status,
+        )
+        raise HTTPException(status_code=exc.http_status, detail=str(exc)) from exc
+    except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+        error = ProviderTimeoutError(f'{body.provider.title()} request timed out.')
+        _record_connection_test_failure(
+            db, who, body.provider, body.model, attempt_id, error.category, error.http_status,
+        )
+        raise HTTPException(status_code=error.http_status, detail=str(error)) from exc
+    except httpx.RequestError as exc:
+        error = ProviderNetworkError(f'{body.provider.title()} network request failed.')
+        _record_connection_test_failure(
+            db, who, body.provider, body.model, attempt_id, error.category, error.http_status,
+        )
+        raise HTTPException(status_code=error.http_status, detail=str(error)) from exc
+    except ValueError as exc:
+        category = 'budget_or_rate_configuration'
+        status_code = 429 if 'Monthly AI budget' in str(exc) else 422
+        _record_connection_test_failure(
+            db, who, body.provider, body.model, attempt_id, category, status_code,
+        )
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    except Exception as exc:
+        error_category = 'internal_error'
+        _record_connection_test_failure(
+            db, who, body.provider, body.model, attempt_id, error_category, 500,
+        )
+        logger.error(
+            'AI provider connection test failed for %s/%s (%s)',
+            body.provider,
+            body.model,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f'{body.provider.title()} connection test encountered an internal error ({error_category}).',
+        ) from exc
+
+
+def _record_connection_test_failure(
+    db: Session,
+    who: str,
+    provider: str,
+    model: str,
+    attempt_id: str | None,
+    error_category: str,
+    status_code: int,
+):
+    from app.services.claim_workflow import record_failed_run
+
+    if attempt_id is not None:
+        record_failed_run(
+            db,
+            None,
+            'provider_connection_test',
+            provider,
+            model,
+            error_category,
+            attempt_id=attempt_id,
+        )
+    audit(db, 'ai_provider_connection_test', 'configuration', 'error', None, who, {
+        'provider': provider,
+        'model': model,
+        'stage': 'provider_connection_test',
+        'error_category': error_category,
+        'status_code': status_code,
+        'execution_status': 'failed',
+    })
+
+
 @router.get('/models')
-def models():
+def models(db: Session = Depends(get_db)):
     from app.services.llm_gateway import LLMGateway
-    return {'configured_providers': [{'provider': provider, 'model': model} for provider, model in LLMGateway().available()]}
+    return {'configured_providers': [{'provider': provider, 'model': model} for provider, model in LLMGateway().available(db)]}

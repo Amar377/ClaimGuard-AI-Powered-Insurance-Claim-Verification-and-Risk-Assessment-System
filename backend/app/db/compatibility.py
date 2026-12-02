@@ -46,8 +46,6 @@ def upgrade_legacy_schema(bind=None) -> None:
                 run_columns = {column['name'] for column in inspect(connection).get_columns('model_runs')}
                 if 'cost_status' not in run_columns:
                     connection.execute(text("ALTER TABLE model_runs ADD COLUMN cost_status VARCHAR(40) NOT NULL DEFAULT 'estimate_unverified'"))
-                if 'usage_status' not in run_columns:
-                    connection.execute(text("ALTER TABLE model_runs ADD COLUMN usage_status VARCHAR(40) NOT NULL DEFAULT 'unknown'"))
         if bind is engine:
             with engine.begin() as connection:
                 apply(connection)

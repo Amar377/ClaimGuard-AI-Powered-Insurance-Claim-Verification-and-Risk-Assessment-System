@@ -25,6 +25,9 @@ _PERIL_TERMS = {
 }
 
 _RISK_POINTS = {'low': 10, 'medium': 25, 'high': 50}
+_REVIEWER_DECISION_REQUIRED_ISSUE = (
+    'Policy checks identified a possible disqualifier; reviewer decision required.'
+)
 
 
 def _normalized(value: str | None) -> str:
@@ -456,41 +459,336 @@ def assess_fraud_risk(
     }
 
 
+def _same_claim_value(field: str, left, right) -> bool:
+    if field == 'claim_amount':
+        try:
+            return abs(float(left) - float(right)) < 0.005
+        except (TypeError, ValueError):
+            return False
+    if field == 'incident_date':
+        left_date, right_date = _parse_date(str(left)), _parse_date(str(right))
+        if left_date is not None and right_date is not None:
+            return left_date == right_date
+    if field == 'policy_number':
+        return _policy_key(str(left)) == _policy_key(str(right))
+    return _normalized(str(left)) == _normalized(str(right))
+
+
+def _build_supporting_evidence(
+    extracted_data: dict,
+    verification: dict,
+    documents: list[ClaimDocument],
+) -> list[dict]:
+    documents_by_id = {document.id: document for document in documents if document.id is not None}
+    evidence_by_key: dict[tuple, dict] = {}
+
+    def add_reference(field: str, value, reference: dict, verified_by: str) -> None:
+        if field not in extracted_data or value in (None, ''):
+            return
+        expected = extracted_data.get(field)
+        if not _same_claim_value(field, value, expected):
+            return
+        document = documents_by_id.get(reference.get('document_id'))
+        filename = reference.get('filename')
+        quote = reference.get('quote')
+        if (
+            document is None
+            or filename != document.filename
+            or not isinstance(quote, str)
+            or not quote.strip()
+            or _normalized(quote) not in _normalized(document.extracted_text or '')
+        ):
+            return
+        page_number = reference.get('page_number')
+        if not isinstance(page_number, int) or page_number < 1:
+            page_number = None
+        key = (field, document.id, _normalized(quote), page_number)
+        item = evidence_by_key.setdefault(key, {
+            'field': field,
+            'value': expected,
+            'document_id': document.id,
+            'filename': document.filename,
+            'quote': quote,
+            'page_number': page_number,
+            'document_type': document.document_type,
+            'classification_status': document.classification_status,
+            'verified_by': [],
+        })
+        if verified_by not in item['verified_by']:
+            item['verified_by'].append(verified_by)
+
+    for field, reference in (extracted_data.get('field_evidence') or {}).items():
+        if not isinstance(reference, dict) or reference.get('verified') is not True:
+            continue
+        add_reference(
+            field,
+            extracted_data.get(field),
+            reference,
+            'document_provenance',
+        )
+
+    for reference in verification.get('source_references') or []:
+        if not isinstance(reference, dict):
+            continue
+        add_reference(
+            reference.get('field'),
+            reference.get('value'),
+            reference,
+            'independent_verification',
+        )
+
+    return list(evidence_by_key.values())
+
+
+def _cross_document_conflict_issue(field: str, result: dict) -> str:
+    candidates = result.get('candidates') or []
+    details = '; '.join(
+        f"{item.get('value')} ({item.get('filename')}, document {item.get('document_id')})"
+        for item in candidates
+        if isinstance(item, dict)
+    )
+    if details:
+        return f'Cross-document conflict for {field}: {details}.'
+    return f'Unresolved cross-document conflict: {field}.'
+
+
 def build_recommendation(
     policy_validation: dict,
     fraud_assessment: dict,
     analysis_issues: list[str] | None = None,
+    *,
+    extracted_data: dict | None = None,
+    verification: dict | None = None,
+    documents: list[ClaimDocument] | None = None,
+    resolved_issues: list[str] | None = None,
 ) -> dict:
-    policy_status = policy_validation.get('status')
-    unresolved_policy_checks = any(
-        check.get('status') in {'unknown', 'review'}
-        for check in policy_validation.get('checks', [])
+    extracted_data = extracted_data or {}
+    verification = verification or {}
+    documents = documents or []
+    analysis_issues = analysis_issues or []
+    resolved_issues = resolved_issues or []
+    policy_checks = [dict(check) for check in policy_validation.get('checks', [])]
+    supporting_evidence = _build_supporting_evidence(extracted_data, verification, documents)
+    evidence_by_field: dict[str, list[dict]] = {}
+    for item in supporting_evidence:
+        evidence_by_field.setdefault(item['field'], []).append(item)
+    provenance_fields = {
+        field for field, references in evidence_by_field.items()
+        if any('document_provenance' in item['verified_by'] for item in references)
+    }
+    independently_verified_fields = {
+        field for field, references in evidence_by_field.items()
+        if any('independent_verification' in item['verified_by'] for item in references)
+    }
+
+    check_fields = {
+        'policy_validity': ('incident_date',),
+        'claimant_match': ('claimant_name',),
+        'coverage': ('incident_description',),
+        'exclusions': ('incident_description',),
+        'coverage_limit': ('claim_amount',),
+    }
+    for check in policy_checks:
+        references = [
+            item
+            for field in check_fields.get(check.get('code'), ())
+            for item in evidence_by_field.get(field, [])
+        ]
+        if references:
+            check['source_evidence'] = references
+
+    unresolved_issues = list(analysis_issues)
+    cross_analysis = extracted_data.get('cross_document_analysis') or {}
+    conflict_fields = [
+        field for field, result in cross_analysis.items()
+        if isinstance(result, dict)
+        and result.get('status') == 'conflict'
+        and _cross_document_conflict_issue(field, result) not in resolved_issues
+    ]
+    if conflict_fields:
+        unresolved_issues.extend(
+            _cross_document_conflict_issue(field, cross_analysis[field])
+            for field in conflict_fields
+        )
+
+    required_fields = (
+        'claimant_name',
+        'policy_number',
+        'incident_date',
+        'claim_amount',
+        'incident_description',
     )
-    if analysis_issues:
-        outcome = 'human_review'
-        reasons = ['Claim analysis has unresolved extraction, evidence, or consistency issues.']
+    missing_fields = [
+        field for field in required_fields
+        if extracted_data.get(field) in (None, '')
+        or field not in provenance_fields
+        or field not in independently_verified_fields
+    ]
+    if missing_fields:
+        unresolved_issues.extend(
+            f'Missing or unverified essential evidence: {field}.'
+            for field in missing_fields
+        )
+
+    verified_fields = set(verification.get('verified_fields') or [])
+    verification_complete = (
+        verification.get('overall_status') == 'verified'
+        and verification.get('agrees') is True
+        and set(required_fields).issubset(verified_fields)
+        and set(required_fields).issubset(independently_verified_fields)
+        and not verification.get('unverified_fields')
+        and not verification.get('missing_evidence')
+        and not verification.get('contradictions')
+        and not verification.get('conflicts')
+    )
+    if not verification_complete:
+        unresolved_issues.append(
+            'Independent verification is unavailable or incomplete.'
+        )
+    if conflict_fields or verification.get('contradictions') or verification.get('conflicts'):
+        unresolved_issues.append('Evidence conflicts remain unresolved.')
+
+    document_classifications = [
+        {
+            'document_id': document.id,
+            'filename': document.filename,
+            'document_type': document.document_type,
+            'confidence': document.classification_confidence,
+            'reason': document.classification_reason,
+            'status': document.classification_status,
+        }
+        for document in documents
+    ]
+    for classification in document_classifications:
+        if classification['status'] != 'classified':
+            unresolved_issues.append(
+                f"Document classification needs review ({classification['filename']}): "
+                f"{classification['status']}."
+            )
+
+    policy_status = policy_validation.get('status')
+    unresolved_policy_checks = [
+        check for check in policy_checks
+        if check.get('status') in {'unknown', 'review'}
+    ]
+    if policy_status == 'unavailable':
+        unresolved_issues.append('No matching policy registry record is available; this is not proof of ineligibility.')
     elif policy_status == 'demo_only':
-        outcome = 'human_review'
-        reasons = ['Policy data is synthetic demo data and is not authoritative.']
-    elif policy_status == 'invalid':
-        if unresolved_policy_checks:
-            outcome = 'human_review'
-            reasons = ['A policy check failed and other policy evidence remains unresolved; human review is required.']
-        else:
-            outcome = 'recommend_rejection'
-            reasons = ['One or more authoritative policy checks failed; a reviewer must verify the evidence before any decision.']
-    elif policy_status != 'valid':
-        outcome = 'human_review'
-        reasons = ['Policy information is unavailable or incomplete; human review is required.']
-    elif fraud_assessment.get('level') != 'low':
-        outcome = 'human_review'
-        reasons = ['Explainable risk indicators require human review; they are not findings of fraud.']
+        unresolved_issues.append('Policy data is synthetic demo data and is not authoritative.')
+    elif policy_status != 'valid' and policy_status != 'invalid':
+        unresolved_issues.append('Policy information is unavailable or incomplete.')
+    for check in unresolved_policy_checks:
+        unresolved_issues.append(
+            f"Policy check requires review ({check.get('label', check.get('code'))}): "
+            f"{check.get('detail', 'Evidence is incomplete')}."
+        )
+
+    risk_level = fraud_assessment.get('level', 'unassessed')
+    risk_indicators = list(fraud_assessment.get('indicators') or [])
+    if risk_level in {'medium', 'high'}:
+        unresolved_issues.append(
+            f'{risk_level.title()} risk indicators require human review; they are not proof of fraud.'
+        )
+
+    unresolved_issues = list(dict.fromkeys(unresolved_issues))
+    failed_checks = [check for check in policy_checks if check.get('status') == 'fail']
+    eligible_failure_codes = {
+        'policy_validity',
+        'coverage',
+        'coverage_limit',
+        'exclusions',
+    }
+    supported_failure_fields = {
+        'policy_validity': 'incident_date',
+        'coverage': 'incident_description',
+        'coverage_limit': 'claim_amount',
+        'exclusions': 'incident_description',
+    }
+    confirmed_policy_failures = [
+        check for check in failed_checks
+        if check.get('code') in eligible_failure_codes
+        and evidence_by_field.get(supported_failure_fields[check['code']])
+    ]
+    has_unsupported_policy_failure = any(
+        check not in confirmed_policy_failures for check in failed_checks
+    )
+    if policy_status == 'invalid' and has_unsupported_policy_failure:
+        unresolved_issues.append(
+            'A failed policy check is not sufficiently supported by verified source evidence for an ineligibility recommendation.'
+        )
+    if policy_status == 'invalid' and not failed_checks:
+        unresolved_issues.append(
+            'Policy validation is marked invalid without a specific failed check.'
+        )
+    unresolved_issues = list(dict.fromkeys(unresolved_issues))
+    authoritative_policy = (
+        policy_validation.get('policy_found') is True
+        and policy_validation.get('authoritative') is True
+    )
+    eligibility_blockers = [
+        issue for issue in unresolved_issues
+        if issue != _REVIEWER_DECISION_REQUIRED_ISSUE
+    ]
+
+    if (
+        policy_status == 'invalid'
+        and authoritative_policy
+        and confirmed_policy_failures
+        and not has_unsupported_policy_failure
+        and not eligibility_blockers
+    ):
+        outcome = 'likely_ineligible'
+        explanation = (
+            'Verified claim evidence conflicts with an authoritative policy condition: '
+            + '; '.join(
+                f"{check.get('label', check.get('code'))}: {check.get('detail', 'condition failed')}"
+                for check in confirmed_policy_failures
+            )
+        )
+    elif (
+        policy_status == 'valid'
+        and policy_validation.get('authoritative') is True
+        and not unresolved_issues
+        and risk_level == 'low'
+    ):
+        outcome = 'likely_eligible'
+        explanation = (
+            'Required claim evidence was independently verified, authoritative policy checks passed, '
+            'and no unresolved issues or elevated risk indicators were found. This is not a final decision.'
+        )
     else:
-        outcome = 'eligible_for_approval'
-        reasons = ['Available authoritative policy checks passed and no elevated risk indicators were detected. A reviewer still makes the decision.']
+        outcome = 'needs_human_review'
+        explanation = (
+            'Available extraction, evidence, verification, policy, classification, or risk results '
+            'contain unresolved issues; a human reviewer must assess them.'
+        )
+
     return {
+        'status': outcome,
         'outcome': outcome,
-        'reasons': reasons,
+        'explanation': explanation,
+        'reasons': [explanation],
+        'supporting_evidence': supporting_evidence,
+        'unresolved_issues': unresolved_issues,
+        'policy_checks': policy_checks,
+        'verification_status': {
+            'status': verification.get('overall_status', 'unavailable'),
+            'agrees': verification.get('agrees', False),
+            'verified_fields': verification.get('verified_fields', []),
+            'unverified_fields': verification.get('unverified_fields', list(required_fields)),
+            'contradictions': verification.get('contradictions', []),
+            'missing_evidence': verification.get('missing_evidence', []),
+        },
+        'document_classifications': document_classifications,
+        'risk_assessment': {
+            'level': risk_level,
+            'score': fraud_assessment.get('score'),
+            'indicators': risk_indicators,
+            'disclaimer': fraud_assessment.get(
+                'disclaimer',
+                'Risk indicators are review signals, not proof of fraud.',
+            ),
+        },
         'automatic_decision_taken': False,
-        'review_required': outcome != 'eligible_for_approval',
+        'review_required': outcome in {'likely_ineligible', 'needs_human_review'},
     }

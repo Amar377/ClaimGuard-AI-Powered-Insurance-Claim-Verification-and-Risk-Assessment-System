@@ -20,6 +20,9 @@ class Claim(Base):
     extracted_data: Mapped[dict]=mapped_column(JSON, default=dict)
     verification: Mapped[dict]=mapped_column(JSON, default=dict)
     issues: Mapped[list]=mapped_column(JSON, default=list)
+    issue_history: Mapped[list]=mapped_column(
+        JSON, nullable=False, default=list, server_default='[]'
+    )
     policy_validation: Mapped[dict|None]=mapped_column(JSON, nullable=True)
     fraud_assessment: Mapped[dict|None]=mapped_column(JSON, nullable=True)
     final_recommendation: Mapped[dict|None]=mapped_column(JSON, nullable=True)
@@ -28,7 +31,25 @@ class Claim(Base):
     documents: Mapped[list['ClaimDocument']]=relationship(back_populates='claim', cascade='all, delete-orphan')
 class ClaimDocument(Base):
     __tablename__='claim_documents'
-    __table_args__ = (Index('uq_claim_documents_claim_sha256', 'claim_id', 'sha256', unique=True),)
+    __table_args__ = (
+        Index('uq_claim_documents_claim_sha256', 'claim_id', 'sha256', unique=True),
+        CheckConstraint(
+            "document_type IN ('claim_form', 'insurance_policy', 'incident_report', "
+            "'fire_brigade_report', 'police_report', 'damage_assessment', 'repair_estimate', "
+            "'purchase_invoice', 'medical_report', 'identity_document', 'photograph_or_image', "
+            "'other', 'unknown')",
+            name='ck_claim_documents_document_type',
+        ),
+        CheckConstraint(
+            "classification_status IN ('classified', 'uncertain', 'failed', 'unavailable', 'unclassified')",
+            name='ck_claim_documents_classification_status',
+        ),
+        CheckConstraint(
+            'classification_confidence IS NULL OR '
+            '(classification_confidence >= 0 AND classification_confidence <= 1)',
+            name='ck_claim_documents_classification_confidence',
+        ),
+    )
     id: Mapped[int]=mapped_column(Integer, primary_key=True, autoincrement=True)
     claim_id: Mapped[int]=mapped_column(ForeignKey('claims.id', ondelete='CASCADE'), index=True)
     filename: Mapped[str]=mapped_column('original_filename', String(255))
@@ -39,6 +60,16 @@ class ClaimDocument(Base):
     sha256: Mapped[str|None]=mapped_column(String(64), nullable=True, index=True)
     extraction_status: Mapped[str]=mapped_column(String(40), default='pending')
     extraction_error: Mapped[str]=mapped_column(Text, default='')
+    document_type: Mapped[str]=mapped_column(
+        String(40), nullable=False, default='unknown', server_default='unknown'
+    )
+    classification_confidence: Mapped[float|None]=mapped_column(Float, nullable=True)
+    classification_reason: Mapped[str]=mapped_column(
+        Text, nullable=False, default='', server_default=''
+    )
+    classification_status: Mapped[str]=mapped_column(
+        String(30), nullable=False, default='unclassified', server_default='unclassified'
+    )
     created_at: Mapped[object]=mapped_column('uploaded_at', DateTime(timezone=True), server_default=func.now())
     claim: Mapped['Claim']=relationship(back_populates='documents')
 
@@ -76,10 +107,30 @@ class AuditEvent(Base):
     status: Mapped[str]=mapped_column(String(40), default='success')
     details: Mapped[dict]=mapped_column(JSON, default=dict)
     created_at: Mapped[object]=mapped_column(DateTime(timezone=True), server_default=func.now())
+class AIProviderConfiguration(Base):
+    __tablename__ = 'ai_provider_configuration'
+    __table_args__ = (
+        CheckConstraint('id = 1', name='ck_ai_provider_configuration_singleton'),
+        CheckConstraint(
+            "(provider = 'groq' AND model = 'openai/gpt-oss-120b') OR "
+            "(provider = 'gemini' AND model = 'gemini-3.5-flash-lite') OR "
+            "(provider = 'openrouter' AND model = 'openai/gpt-oss-120b')",
+            name='ck_ai_provider_configuration_supported_model',
+        ),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    provider: Mapped[str] = mapped_column(String(40), nullable=False, default='groq')
+    model: Mapped[str] = mapped_column(String(120), nullable=False, default='openai/gpt-oss-120b')
+    routing_mode: Mapped[str] = mapped_column(String(20), nullable=False, default='automatic')
+    updated_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_by: Mapped[str] = mapped_column(String(120), nullable=False, default='system')
+
+
 class ModelRun(Base):
     __tablename__='model_runs'
     id: Mapped[str]=mapped_column(String(36), primary_key=True, default=uid)
     claim_id: Mapped[str|None]=mapped_column(String(36), nullable=True, index=True)
+    analysis_session_id: Mapped[str|None]=mapped_column(String(36), nullable=True, index=True)
     provider: Mapped[str]=mapped_column(String(40))
     model: Mapped[str]=mapped_column(String(120))
     stage: Mapped[str]=mapped_column(String(80))

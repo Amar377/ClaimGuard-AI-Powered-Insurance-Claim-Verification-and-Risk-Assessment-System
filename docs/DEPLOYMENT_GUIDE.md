@@ -16,14 +16,7 @@ notepad .env
 
 Configure `DATABASE_URL`, frontend origin, `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, their model IDs, authentication mode and upload directory in `backend\.env`. The active order is Groq → Gemini → OpenRouter for both extraction and verification; verification skips every extraction provider. Do not overwrite an existing `.env`. The `claimed_amount` database compatibility is handled by Alembic; do not rename the physical column.
 
-If using the bundled PostgreSQL container, start it from the project root in another terminal:
-
-```powershell
-cd "<project path>"
-docker compose up -d db
-```
-
-For a host-run backend using this bundled database, set `DATABASE_URL` to `postgresql+psycopg://postgres:localdevpassword@127.0.0.1:15432/claimguard_db`. The container backend uses the internal `db:5432` address; its Compose environment overrides `DATABASE_URL` accordingly.
+Install PostgreSQL locally and create the ClaimGuard database and user. Set `DATABASE_URL` to the existing database you control, for example `postgresql+psycopg://claimguard:URL_ENCODED_PASSWORD@127.0.0.1:5432/claimguard_db`. Do not replace or reset an existing Render or local database.
 
 Then migrate and start the backend:
 
@@ -46,7 +39,7 @@ Use the URL Vite prints, usually `http://localhost:5173/`. Check `http://127.0.0
 
 ## OCR setup
 
-PDF text extraction and DOCX/TXT extraction run in Python. Scanned PDF or image OCR needs the Tesseract executable. The Docker Compose backend image installs `tesseract-ocr`; a host-run backend requires Tesseract installed and discoverable on `PATH`. If unavailable, the original document is retained with `ocr_unavailable` status and analysis routes it for information/review.
+PDF text extraction and DOCX/TXT extraction run in Python. Scanned PDF or image OCR needs the Tesseract executable. Install Tesseract for Windows and ensure it is discoverable on `PATH`. If unavailable, the original document is retained with `ocr_unavailable` status and analysis routes it for information/review.
 
 ## Authenticated deployment configuration
 
@@ -63,16 +56,9 @@ Set `AUTH_ENABLED=true`, `AUTH_TOKEN_SECRET` (32 or more characters), `AUTH_USER
 
 `AI_MONTHLY_BUDGET_USD` must be positive; budget enforcement cannot be disabled. Provide verified, exact-model input/output rates for every configured active billable provider in `AI_COST_RATES_JSON`. The OpenRouter entry is `openai/gpt-oss-120b` at $0.03/M input and $0.17/M output (verified 2026-11-30), sourced from OpenRouter's [model endpoint metadata](https://openrouter.ai/api/v1/models/openai/gpt-oss-120b/endpoints). Requests are pinned to CoreWeave so those rates apply; if the route or exact rate is unavailable, the request fails closed. Legacy OpenAI rate entries may remain for historical accounting but do not enable OpenAI requests. UTC monthly periods are persisted; the December 2026 period is seeded by migration and later months are created idempotently. Historical unresolved costs remain visible separately and are not carried into a new month's spend. Current-month unknown-cost attempts block further paid calls. Do not edit historical model-run statuses, replace unknown amounts with zero, or delete audit records. The application does not make live provider requests as part of tests.
 
-## Compose deployment
+## Docker-free local operation
 
-The Compose configuration starts PostgreSQL, initializes uploads-volume ownership for the unprivileged backend account, runs the backend Alembic migration before Uvicorn, checks API health, and serves the frontend through Nginx. Nginx proxies `/api` to the backend. Host ports bind to loopback only (`127.0.0.1`); expose a service to other machines only through an intentionally configured deployment or reverse proxy. From project root, after configuring `backend/.env`:
-
-```powershell
-docker compose config --quiet
-docker compose up --build
-```
-
-Verified in this workspace: both images built, PostgreSQL and backend report healthy, the frontend container is running, and the frontend proxy returned 200 for health/schema/auth. The backend runs as UID 10001; a real API upload/extraction wrote to the named volume, and the synthetic claim and file were removed afterward. A separate live upload-to-verification flow also completed through Compose. Nimbus deployment remains unverified. The Compose database uses a local-only default password; provide `POSTGRES_PASSWORD` for non-local use.
+Docker configuration has been removed. Run PostgreSQL and Tesseract natively on Windows, migrate the existing database, start FastAPI, and start Vite as described above.
 
 ## ByteXL Nimbus
 

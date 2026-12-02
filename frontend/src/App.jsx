@@ -2,13 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity, AlertTriangle, BrainCircuit, CheckCircle2, ChevronRight, Copy,
   Clock3, Download, FileText, Plus, RefreshCw,
-  Search, ShieldCheck, Upload,
+  Search, Settings2, ShieldCheck, Upload,
 } from 'lucide-react';
 import api, { setAuthToken } from './lib/api';
 
-const blankForm = { claimant_name: '', policy_number: '', incident_date: '', claim_amount: '', incident_description: '' };
 const money = (n) => n == null ? '—' : new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(n);
-const usd = (n) => n == null ? 'Unavailable' : new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 6 }).format(Number(n));
+const usd = (n) => n == null ? 'Unavailable' : new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 9 }).format(Number(n));
 const when = (value) => value ? new Date(value).toLocaleString() : '—';
 const statusClass = (status) => `pill ${status || 'draft'}`;
 const riskLabel = (level) => ({ low: 'Low', medium: 'Medium', high: 'High' }[level] || 'Unassessed');
@@ -66,6 +65,66 @@ function ProviderUsageChart({ providers = [] }) {
           : <b className="cost-unavailable">Unavailable · {item.unknown_cost_attempts} unresolved attempt(s)</b>}
       </div>
     </div>)}
+  </div>;
+}
+
+function ModelRunRow({ run }) {
+  const usage = run.usage_status === 'provider_reported'
+    ? `Provider-reported token usage · ${run.input_tokens} input / ${run.output_tokens} output`
+    : run.usage_status === 'estimated'
+      ? `Estimated token usage · ${run.input_tokens} input / ${run.output_tokens} output`
+      : run.usage_status === 'unavailable'
+        ? 'Token usage unavailable'
+        : `Token usage source unknown · ${run.input_tokens} input / ${run.output_tokens} output`;
+  const executionStatus = run.execution_status || (run.success ? 'success' : 'failed');
+  const statusLabel = { success: 'Succeeded', failed: 'Failed', pending: 'Pending / interrupted' }[executionStatus] || executionStatus;
+  return <div className="run-row">
+    <div>
+      <b>{run.provider} · {run.model}</b>
+      <small>Claim {run.claim_id || '—'} · {run.stage} · {when(run.created_at)}</small>
+      <small>Analysis session · {run.analysis_session_id || 'historical, session not recorded'}</small>
+      <small>{usage}</small>
+      <small>{run.cost_usd != null ? `${run.cost_label || 'Estimated API cost'}: ${usd(run.cost_usd)}` : `${run.cost_label || 'Cost unavailable'}${run.cost_status ? ` (${run.cost_status})` : ''}`}</small>
+      {run.error && <small className="error-text">{run.error}</small>}
+    </div>
+    <span>{run.latency_ms} ms</span>
+    <span className={executionStatus === 'success' ? 'run-ok' : 'run-error'}>{statusLabel}</span>
+  </div>;
+}
+
+function ClaimAIUsage({ usage, loading }) {
+  if (loading && !usage) return <div className="empty compact">Loading recorded AI executions…</div>;
+  if (!usage) return <div className="empty compact">Claim AI usage history is unavailable.</div>;
+  const costText = (summary) => {
+    if (!summary) return 'Unavailable';
+    if (summary.execution_count === 0) return 'No recorded calls';
+    if (summary.cost_complete) return usd(summary.total_cost_usd);
+    return `Unavailable · ${summary.unknown_cost_attempts} unknown-cost attempt(s); known subtotal ${usd(summary.known_cost_subtotal_usd)}`;
+  };
+  return <div className="claim-ai-usage">
+    <p>Includes all recorded calls for this claim, including retries and failed attempts. Costs come from backend accounting; configured rates are estimates.</p>
+    <div className="budget-cards claim-ai-summary">
+      <div><small>Claim analysis total</small><b>{costText(usage.analysis_total)}</b></div>
+      <div><small>Extraction cost</small><b>{costText(usage.stages.extraction)}</b></div>
+      <div><small>Independent verification cost</small><b>{costText(usage.stages.verification)}</b></div>
+    </div>
+    {usage.analysis_sessions?.length
+      ? usage.analysis_sessions.map((session) => <section className="claim-analysis-session" key={session.analysis_session_id || 'legacy'}>
+        <div className="claim-session-heading">
+          <b>{session.analysis_session_id ? `Analysis session ${session.analysis_session_id}` : 'Historical runs · session ID not recorded'}</b>
+          <small>{when(session.started_at)} · {session.analysis_total.execution_count} execution(s)</small>
+        </div>
+        <div className="budget-cards claim-ai-summary">
+          <div><small>Session total</small><b>{costText(session.analysis_total)}</b></div>
+          <div><small>Extraction</small><b>{costText(session.stages.extraction)}</b></div>
+          <div><small>Independent verification</small><b>{costText(session.stages.verification)}</b></div>
+        </div>
+        <div className="run-list claim-run-list">
+          {session.executions.map((run) => <ModelRunRow key={run.id} run={run} />)}
+          {!session.executions.length && <div className="empty compact">No model executions were recorded in this session.</div>}
+        </div>
+      </section>)
+      : <div className="empty compact">No model executions recorded for this claim yet.</div>}
   </div>;
 }
 
@@ -127,13 +186,311 @@ function FraudRiskCard({ assessment }) {
   </section>;
 }
 
-function RecommendationCard({ recommendation }) {
-  if (!recommendation) return <section className="recommendation-card"><div className="section-title">Final recommendation</div><p className="muted">Not available until policy and risk assessments are completed.</p></section>;
-  const outcome = recommendation.outcome || 'human_review';
-  return <section className={`recommendation-card ${outcome}`}>
-    <div><small>Decision support · not an automated decision</small><h3>{outcome.replaceAll('_', ' ')}</h3></div>
-    <ul>{(recommendation.reasons || []).map((reason) => <li key={reason}>{reason}</li>)}</ul>
-    <b className="recommendation-foot">Human reviewer makes the final claim decision.</b>
+const recommendationOutcomeLabels = {
+  likely_eligible: 'Likely eligible',
+  likely_ineligible: 'Likely ineligible',
+  needs_human_review: 'Human review required',
+  human_review: 'Human review required',
+  eligible_for_approval: 'Legacy recommendation: potential eligibility',
+  recommend_rejection: 'Legacy recommendation: potential ineligibility',
+};
+
+function readableValue(value, fallback = 'Not recorded') {
+  if (value == null || value === '') return fallback;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (Array.isArray(value)) return value.map((item) => readableValue(item, '')).filter(Boolean).join(', ') || fallback;
+  return fallback;
+}
+
+function readableIssue(issue) {
+  if (typeof issue === 'string') return issue;
+  if (!issue || typeof issue !== 'object') return readableValue(issue, 'Issue details unavailable');
+  const label = issue.field || issue.code || issue.label;
+  const detail = issue.reason || issue.detail || issue.message || issue.explanation;
+  return [label, detail].filter((value) => typeof value === 'string' && value.trim()).join(': ')
+    || 'Issue details unavailable';
+}
+
+function evidenceVerificationLabel(item) {
+  const verifiedBy = Array.isArray(item.verified_by) ? item.verified_by : [];
+  const hasKnownVerifier = verifiedBy.some((source) => (
+    source === 'document_provenance' || source === 'independent_verification'
+  ));
+  if (!item.filename || !item.quote) return 'Unverified · source reference unavailable';
+  if (item.verified === false || item.verification_status === 'unverified') return 'Unverified evidence';
+  if (verifiedBy.includes('document_provenance') && verifiedBy.includes('independent_verification')) {
+    return 'Verified by document provenance and independent verification';
+  }
+  if (item.verified === true) return 'Verified source evidence';
+  if (verifiedBy.includes('independent_verification')) return 'Independently verified reference';
+  if (verifiedBy.includes('document_provenance')) return 'Document source verified · independent reference not recorded';
+  if (item.verified === true) return 'Verified source evidence';
+  if (!hasKnownVerifier && item.verified !== true) return 'Unverified · verification source not recognized';
+  return 'Verification status not recorded';
+}
+
+function EvidenceItem({ item }) {
+  const verifiedBy = Array.isArray(item.verified_by) ? item.verified_by : [];
+  const hasKnownVerifier = verifiedBy.some((source) => (
+    source === 'document_provenance' || source === 'independent_verification'
+  ));
+  const isUnverified = item.verified === false || item.verification_status === 'unverified'
+    || !item.filename || !item.quote || (!hasKnownVerifier && item.verified !== true);
+  const confidence = item.confidence == null ? null : Number(item.confidence);
+  return <article className={`recommendation-evidence ${isUnverified ? 'unverified' : 'verified'}`}>
+    <div className="recommendation-evidence-heading">
+      <b>{readableValue(item.field, 'Claim field').replaceAll('_', ' ')}</b>
+      <span className={`evidence-verification ${isUnverified ? 'unverified' : 'verified'}`}>
+        {evidenceVerificationLabel(item)}
+      </span>
+    </div>
+    <dl>
+      <div><dt>Extracted value</dt><dd>{readableValue(item.value)}</dd></div>
+      <div><dt>Source document</dt><dd>{item.filename || 'Source filename unavailable'}</dd></div>
+      {item.document_id != null && <div><dt>Document ID</dt><dd>#{readableValue(item.document_id)}</dd></div>}
+      {item.page_number != null && Number(item.page_number) > 0 && <div><dt>Page</dt><dd>{readableValue(item.page_number)}</dd></div>}
+      {Number.isFinite(confidence) && <div><dt>Evidence confidence</dt><dd>{Math.round(confidence * 100)}%</dd></div>}
+    </dl>
+    {item.quote
+      ? <blockquote>{item.quote}</blockquote>
+      : <p className="source-unavailable">Evidence quote unavailable; no citation has been inferred.</p>}
+  </article>;
+}
+
+function ReviewerDecisionSummary({ decision }) {
+  const labels = {
+    pending: 'Pending reviewer decision',
+    approve: 'Approved by reviewer',
+    reject: 'Rejected by reviewer',
+    request_information: 'Information requested by reviewer',
+  };
+  const value = typeof decision === 'string' && decision.trim()
+    ? labels[decision] || decision.replaceAll('_', ' ')
+    : 'Not recorded';
+  return <aside className="reviewer-decision-summary" aria-label="Actual reviewer decision">
+    <small>Actual reviewer decision</small>
+    <b>{value}</b>
+  </aside>;
+}
+
+function ClaimIssueResolutionPanel({ claim, authEnabled, authRole, busy, onResolve }) {
+  const [drafts, setDrafts] = useState({});
+  const unresolvedIssues = Array.isArray(claim.issues)
+    ? claim.issues.filter((issue) => typeof issue === 'string') : [];
+  const resolvedIssues = Array.isArray(claim.issue_history)
+    ? claim.issue_history.filter((item) => item?.status === 'resolved') : [];
+  const canResolve = !authEnabled || ['reviewer', 'admin'].includes(authRole);
+
+  function updateDraft(issue, key, value) {
+    setDrafts((current) => ({
+      ...current,
+      [issue]: { ...(current[issue] || {}), [key]: value },
+    }));
+  }
+
+  async function submitResolution(event, issue) {
+    event.preventDefault();
+    const draft = drafts[issue] || {};
+    const resolved = await onResolve(issue, draft.note || '', draft.basis || '');
+    if (resolved) {
+      setDrafts((current) => {
+        const next = { ...current };
+        delete next[issue];
+        return next;
+      });
+    }
+  }
+
+  return <section className="issue-resolution-panel" aria-labelledby="issue-resolution-title">
+    <div className="issue-resolution-heading">
+      <div>
+        <h3 id="issue-resolution-title">Issue resolution</h3>
+        <p>Issues remain open until an authorized reviewer records a resolution. Final decisions stay separate.</p>
+      </div>
+      {unresolvedIssues.length > 0 && <span className="issue-count">{unresolvedIssues.length} unresolved</span>}
+    </div>
+    <section className="issue-list unresolved-issue-list" aria-labelledby="unresolved-issue-title">
+      <h4 id="unresolved-issue-title">Unresolved issues</h4>
+      {unresolvedIssues.length ? unresolvedIssues.map((issue, index) => {
+        const draft = drafts[issue] || {};
+        const factualConflict = /\b(conflict(?:ing|s)?|contradict(?:ion|ory|ions)?|disagree(?:ment|s|d)?|mismatch(?:es)?|discrepanc(?:y|ies))\b/i.test(issue);
+        const noteId = `resolution-note-${claim.id}-${index}`;
+        const basisId = `resolution-basis-${claim.id}-${index}`;
+        return <article className="issue-record" key={`${issue}-${index}`}>
+          <b>{issue}</b>
+          {canResolve ? <form onSubmit={(event) => submitResolution(event, issue)}>
+            <label htmlFor={noteId}>Resolution note (required)</label>
+            <textarea
+              id={noteId}
+              required
+              minLength={3}
+              maxLength={4000}
+              value={draft.note || ''}
+              onChange={(event) => updateDraft(issue, 'note', event.target.value)}
+              placeholder="Explain what was reviewed and why this issue is resolved."
+            />
+            {factualConflict && <>
+              <label htmlFor={basisId}>Factual resolution basis (required)</label>
+              <textarea
+                id={basisId}
+                required
+                minLength={3}
+                maxLength={4000}
+                value={draft.basis || ''}
+                onChange={(event) => updateDraft(issue, 'basis', event.target.value)}
+                placeholder="Record the evidence or rationale used to resolve the conflict."
+              />
+            </>}
+            <button className="secondary resolve-issue-button" type="submit" disabled={busy}>
+              Record resolution
+            </button>
+          </form> : <p className="issue-permission-note">A reviewer or administrator must resolve this issue.</p>}
+        </article>;
+      }) : <p className="issue-empty">No unresolved issues.</p>}
+    </section>
+    <section className="issue-list resolved-issue-list" aria-labelledby="resolved-issue-title">
+      <h4 id="resolved-issue-title">Resolved issue history</h4>
+      {resolvedIssues.length ? resolvedIssues.map((item) => <article className="issue-record resolved" key={item.issue_id || `${item.issue}-${item.resolved_at}`}>
+        <b>{item.issue || 'Issue text unavailable'}</b>
+        <p>{item.resolution_note || 'No resolution note recorded.'}</p>
+        {item.resolution_basis && <p><strong>Basis:</strong> {item.resolution_basis}</p>}
+        <small>Resolved by {item.resolved_by || 'reviewer unavailable'} · <time dateTime={item.resolved_at || undefined}>{when(item.resolved_at)}</time></small>
+      </article>) : <p className="issue-empty">No resolved issues recorded.</p>}
+    </section>
+  </section>;
+}
+
+function RecommendationCard({ recommendation, reviewerDecision }) {
+  if (!recommendation || typeof recommendation !== 'object') {
+    return <section className="recommendation-card needs_human_review">
+      <div className="recommendation-header">
+        <small>Decision support · not an approval or rejection</small>
+        <h3>Recommendation unavailable</h3>
+        <p className="muted">No recommendation details were recorded for this claim.</p>
+      </div>
+      <ReviewerDecisionSummary decision={reviewerDecision} />
+      <b className="recommendation-foot">A human reviewer makes the final claim decision.</b>
+    </section>;
+  }
+
+  const rawOutcome = typeof recommendation.outcome === 'string'
+    ? recommendation.outcome
+    : typeof recommendation.status === 'string' ? recommendation.status : '';
+  const outcome = rawOutcome || 'needs_human_review';
+  const outcomeLabel = recommendationOutcomeLabels[outcome]
+    || `Recommendation: ${outcome.replaceAll('_', ' ')}`;
+  const reasons = Array.isArray(recommendation.reasons) ? recommendation.reasons : [];
+  const explanation = typeof recommendation.explanation === 'string' && recommendation.explanation.trim()
+    ? recommendation.explanation
+    : reasons.map(readableIssue).filter(Boolean).join(' ');
+  const evidence = Array.isArray(recommendation.supporting_evidence) ? recommendation.supporting_evidence : [];
+  const unresolvedIssues = Array.isArray(recommendation.unresolved_issues) ? recommendation.unresolved_issues : null;
+  const verification = recommendation.verification_status && typeof recommendation.verification_status === 'object'
+    ? recommendation.verification_status : null;
+  const verifiedFields = Array.isArray(verification?.verified_fields) ? verification.verified_fields : [];
+  const unverifiedFields = Array.isArray(verification?.unverified_fields) ? verification.unverified_fields : [];
+  const contradictions = Array.isArray(verification?.contradictions) ? verification.contradictions : [];
+  const missingEvidence = Array.isArray(verification?.missing_evidence) ? verification.missing_evidence : [];
+  const classifications = Array.isArray(recommendation.document_classifications)
+    ? recommendation.document_classifications : [];
+  const policyChecks = Array.isArray(recommendation.policy_checks) ? recommendation.policy_checks : [];
+  const riskAssessment = recommendation.risk_assessment && typeof recommendation.risk_assessment === 'object'
+    ? recommendation.risk_assessment : null;
+  const riskIndicators = Array.isArray(riskAssessment?.indicators) ? riskAssessment.indicators : [];
+  const automaticDecision = typeof recommendation.automatic_decision_taken === 'boolean'
+    ? recommendation.automatic_decision_taken ? 'Yes · recorded by API' : 'No'
+    : 'Not recorded';
+  const reviewRequired = typeof recommendation.review_required === 'boolean'
+    ? recommendation.review_required ? 'Yes' : 'No'
+    : 'Not recorded';
+
+  return <section className={`recommendation-card ${outcome}`} aria-labelledby="recommendation-title">
+    <div className="recommendation-header">
+      <small>Decision support · not an approval or rejection</small>
+      <span className={`recommendation-outcome ${outcome}`}>{outcomeLabel}</span>
+      <h3 id="recommendation-title">Final recommendation</h3>
+      <p className="recommendation-explanation">
+        {explanation || 'No explanation was recorded for this recommendation.'}
+      </p>
+      <div className="recommendation-metadata">
+        <span>Human review required: <b>{reviewRequired}</b></span>
+        <span>Automatic decision taken: <b>{automaticDecision}</b></span>
+      </div>
+    </div>
+
+    <div className="recommendation-details">
+      <section className="recommendation-section" aria-labelledby="recommendation-evidence-title">
+        <h4 id="recommendation-evidence-title">Supporting evidence</h4>
+        {evidence.length
+          ? <div className="recommendation-evidence-list">{evidence.map((item, index) => (
+            <EvidenceItem key={`${item?.field || 'evidence'}-${item?.document_id ?? 'source'}-${index}`} item={item || {}} />
+          ))}</div>
+          : <p className="recommendation-empty">No source-linked supporting evidence was recorded.</p>}
+      </section>
+
+      <section className="recommendation-section unresolved-section" aria-labelledby="recommendation-issues-title">
+        <h4 id="recommendation-issues-title">Unresolved issues</h4>
+        {unresolvedIssues?.length
+          ? <ul>{unresolvedIssues.map((issue, index) => <li key={index}>{readableIssue(issue)}</li>)}</ul>
+          : unresolvedIssues
+            ? <p className="recommendation-empty">No unresolved issues recorded.</p>
+            : <p className="recommendation-empty">Unresolved issue details were not recorded for this recommendation.</p>}
+      </section>
+
+      <section className="recommendation-section" aria-labelledby="recommendation-verification-title">
+        <h4 id="recommendation-verification-title">Independent verification</h4>
+        {verification ? <>
+          <p><b>Status:</b> {readableValue(verification.status, 'Not recorded').replaceAll('_', ' ')}</p>
+          <p><b>Agrees with extraction:</b> {verification.agrees == null ? 'Not recorded' : verification.agrees ? 'Yes' : 'No'}</p>
+          <p><b>Verified fields:</b> {verifiedFields.length ? verifiedFields.map((field) => readableValue(field)).join(', ') : 'None recorded'}</p>
+          <p><b>Unverified fields:</b> {unverifiedFields.length ? unverifiedFields.map((field) => readableValue(field)).join(', ') : 'None recorded'}</p>
+          {!!contradictions.length && <div><b>Contradictions</b><ul>{contradictions.map((item, index) => <li key={index}>{readableIssue(item)}</li>)}</ul></div>}
+          {!!missingEvidence.length && <div><b>Missing evidence</b><ul>{missingEvidence.map((item, index) => <li key={index}>{readableIssue(item)}</li>)}</ul></div>}
+        </> : <p className="recommendation-empty">Independent verification details were not recorded.</p>}
+      </section>
+
+      <section className="recommendation-section" aria-labelledby="recommendation-classification-title">
+        <h4 id="recommendation-classification-title">Document classifications</h4>
+        {classifications.length
+          ? <div className="classification-list">{classifications.map((item, index) => <article className="classification-item" key={`${item?.document_id ?? 'document'}-${index}`}>
+            <b>{item?.filename || 'Filename unavailable'}</b>
+            <span>{readableValue(item?.document_type, 'Type not recorded').replaceAll('_', ' ')} · {readableValue(item?.status, 'Status not recorded').replaceAll('_', ' ')}</span>
+            {item?.confidence != null && Number.isFinite(Number(item.confidence)) && <small>Confidence: {Math.round(Number(item.confidence) * 100)}%</small>}
+            {item?.reason && <small>{item.reason}</small>}
+          </article>)}</div>
+          : <p className="recommendation-empty">Classification details were not recorded.</p>}
+        <p className="classification-disclaimer">Document classification is a descriptive aid; it does not prove authenticity or policy coverage.</p>
+      </section>
+
+      {!!policyChecks.length && <section className="recommendation-section" aria-labelledby="recommendation-policy-title">
+        <h4 id="recommendation-policy-title">Policy checks used in this recommendation</h4>
+        <div className="recommendation-policy-checks">{policyChecks.map((check, index) => <article className="recommendation-policy-check" key={check?.code || index}>
+          <b>{check?.label || check?.code || 'Policy check'} · {readableValue(check?.status, 'Not recorded').replaceAll('_', ' ')}</b>
+          {check?.detail && <p>{check.detail}</p>}
+          {Array.isArray(check?.source_evidence) && check.source_evidence.map((item, evidenceIndex) => <div className="policy-source-evidence" key={`${item?.document_id ?? 'source'}-${evidenceIndex}`}>
+            <small>{item?.filename || 'Source filename unavailable'}{item?.document_id != null ? ` · Document #${item.document_id}` : ''}{item?.page_number != null ? ` · Page ${item.page_number}` : ''}</small>
+            {item?.quote && <blockquote>{item.quote}</blockquote>}
+          </div>)}
+        </article>)}</div>
+      </section>}
+
+      {riskAssessment && <section className="recommendation-section" aria-labelledby="recommendation-risk-title">
+        <h4 id="recommendation-risk-title">Risk indicators</h4>
+        <p><b>Risk level:</b> {readableValue(riskAssessment.level, 'Not recorded')}</p>
+        {riskIndicators.length
+          ? <ul>{riskIndicators.map((item, index) => <li key={`${item?.code || 'indicator'}-${index}`}>
+            <b>{item?.title || 'Review indicator'}</b>{item?.explanation ? `: ${item.explanation}` : ''}
+          </li>)}</ul>
+          : <p className="recommendation-empty">No risk indicators were recorded.</p>}
+        {riskAssessment.disclaimer && <p className="risk-disclaimer">{riskAssessment.disclaimer}</p>}
+      </section>}
+    </div>
+
+    <div className="recommendation-separation">
+      <b>Recommendation only</b>
+      <span>This is not a claim approval or rejection. A human reviewer makes the final decision.</span>
+      <ReviewerDecisionSummary decision={reviewerDecision} />
+    </div>
   </section>;
 }
 
@@ -203,22 +560,30 @@ export default function App() {
   const [stagedFiles, setStagedFiles] = useState([]);
   const [auditEvents, setAuditEvents] = useState([]);
   const [modelRuns, setModelRuns] = useState([]);
+  const [claimAIUsage, setClaimAIUsage] = useState(null);
+  const [claimAIUsageLoading, setClaimAIUsageLoading] = useState(false);
   const [budgetLiabilities, setBudgetLiabilities] = useState({ historical: [], current_month_unknown: [], reconciliations: [] });
   const [activity, setActivity] = useState([]);
   const [tab, setTab] = useState('home');
-  const [form, setForm] = useState(blankForm);
   const [query, setQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [submissionStage, setSubmissionStage] = useState('');
   const [message, setMessage] = useState('');
   const [authEnabled, setAuthEnabled] = useState(false);
   const [authChecked, setAuthChecked] = useState(false);
   const [accessToken, setAccessToken] = useState('');
   const [authRole, setAuthRole] = useState('');
   const [loginForm, setLoginForm] = useState({ username: '', password: '' });
+  const [aiProviders, setAiProviders] = useState([]);
+  const [aiSelection, setAiSelection] = useState({ provider: 'groq', model: 'openai/gpt-oss-120b', routing_mode: 'automatic' });
+  const [aiConnectionStatus, setAiConnectionStatus] = useState('Not configured');
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiSaving, setAiSaving] = useState(false);
   const selectionVersion = useRef(0);
+  const newClaimSubmissionInProgress = useRef(false);
 
   function selectClaim(claim) {
     selectionVersion.current += 1;
@@ -273,7 +638,7 @@ export default function App() {
   useEffect(() => { if (authChecked && authEnabled && accessToken) load(); }, [authChecked, authEnabled, accessToken]);
   useEffect(() => {
     let active = true;
-    if (!selected) { setDocuments([]); setAuditEvents([]); return undefined; }
+    if (!selected) { setDocuments([]); setAuditEvents([]); setClaimAIUsage(null); return undefined; }
     Promise.all([
       api.get(`/claims/${selected.id}/documents`),
       api.get(`/claims/${selected.id}/audit`),
@@ -284,23 +649,96 @@ export default function App() {
     });
     return () => { active = false; };
   }, [selected?.id, selected?.updated_at]);
-
-  async function createClaim(event) {
-    event.preventDefault(); setBusy(true);
-    const selectionVersionAtStart = selectionVersion.current;
-    try {
-      const result = await api.post('/claims', {
-        ...form,
-        claim_amount: form.claim_amount === '' ? null : Number(form.claim_amount),
-        incident_date: form.incident_date || null,
-      });
-      if (selectionVersion.current === selectionVersionAtStart) {
-        selectClaim(result.data); setForm(blankForm);
+  useEffect(() => {
+    let active = true;
+    if (!selected) { setClaimAIUsage(null); setClaimAIUsageLoading(false); return undefined; }
+    setClaimAIUsageLoading(true);
+    api.get(`/claims/${selected.id}/ai-usage`).then(({ data }) => {
+      if (active) setClaimAIUsage(data);
+    }).catch((error) => {
+      if (active) {
+        setClaimAIUsage(null);
+        setMessage(error.response?.data?.detail || 'Could not load claim AI usage history.');
       }
-      setMessage('Claim saved. Missing information is recorded for follow-up.');
+    }).finally(() => {
+      if (active) setClaimAIUsageLoading(false);
+    });
+    return () => { active = false; };
+  }, [selected?.id, selected?.updated_at]);
+
+  async function submitNewClaim(event) {
+    event.preventDefault();
+    if (newClaimSubmissionInProgress.current) return;
+    if (!stagedFiles.length) {
+      setMessage('Select at least one claim form or supporting document.');
+      return;
+    }
+    newClaimSubmissionInProgress.current = true;
+    setBusy(true);
+    setUploadProgress(0);
+    setSubmissionStage('creating');
+    const selectionVersionAtStart = selectionVersion.current;
+    let createdClaimId = null;
+    try {
+      const { data: draft } = await api.post('/claims', {});
+      createdClaimId = draft.id;
+      const payload = new FormData();
+      stagedFiles.forEach((file) => payload.append('files', file));
+      setSubmissionStage('uploading');
+      const { data: uploadResult } = await api.post(`/claims/${draft.id}/documents/batch`, payload, {
+        onUploadProgress: (progress) => {
+          if (progress.total) setUploadProgress(Math.round(progress.loaded * 100 / progress.total));
+        },
+      });
+      const uploadedDocuments = uploadResult.documents || [];
+      if (uploadedDocuments.length !== stagedFiles.length) {
+        throw new Error('The server did not confirm every selected document upload.');
+      }
+      const documentsNeedingReview = uploadedDocuments.filter((document) => (
+        document.extraction_status !== 'extracted' || Number(document.characters_extracted) === 0
+      ));
+      if (documentsNeedingReview.length) {
+        const details = documentsNeedingReview.map((document) => (
+          `${document.filename}: ${document.extraction_error || (document.extraction_status || 'unknown extraction status').replaceAll('_', ' ')}`
+        )).join(' ');
+        const { data: savedDraft } = await api.get(`/claims/${draft.id}`);
+        if (selectionVersion.current === selectionVersionAtStart) selectClaim(savedDraft);
+        setStagedFiles([]);
+        setMessage(`Documents were uploaded, but analysis was not started. Review required: ${details}`);
+        await load();
+        return;
+      }
+
+      setStagedFiles([]);
+      setSubmissionStage('analyzing');
+      setMessage('Documents uploaded. Extracting claim details and running independent verification…');
+      const { data: analyzedClaim } = await api.post(`/claims/${draft.id}/analyze`);
+      if (selectionVersion.current === selectionVersionAtStart) selectClaim(analyzedClaim);
+      setMessage(['under_review', 'needs_information'].includes(analyzedClaim.status)
+        ? 'Analysis finished; human review or additional information is required.'
+        : 'Analysis finished. Review the extracted details and verification.');
       await load();
-    } catch (error) { setMessage(error.response?.data?.detail || 'Could not create claim.'); }
-    finally { setBusy(false); }
+    } catch (error) {
+      let detail = error.response?.data?.detail || error.message || 'Could not submit and analyze claim.';
+      if (createdClaimId && selectionVersion.current === selectionVersionAtStart) {
+        try {
+          const { data: savedDraft } = await api.get(`/claims/${createdClaimId}`);
+          selectClaim(savedDraft);
+          if (error.response?.status === 422) {
+            detail = `${detail} The draft and uploaded documents are available for review.`;
+          }
+        } catch {
+          detail = `${detail} Draft claim #${createdClaimId} was created; reload the claim register to continue.`;
+        }
+      }
+      setMessage(detail);
+      await load();
+    } finally {
+      newClaimSubmissionInProgress.current = false;
+      setBusy(false);
+      setUploadProgress(0);
+      setSubmissionStage('');
+    }
   }
 
   async function signIn(event) {
@@ -315,7 +753,7 @@ export default function App() {
 
   function stageFiles(incoming) {
     const files = Array.from(incoming || []);
-    if (!files.length || !selected) return;
+    if (!files.length) return;
     if (stagedFiles.length + files.length > 10) { setMessage('Upload no more than 10 documents in one batch.'); return; }
     if (files.some((file) => file.size > 12 * 1024 * 1024)) {
       setMessage('Each file must be 12 MB or smaller.'); return;
@@ -331,7 +769,9 @@ export default function App() {
         seen.add(key); return true;
       })];
     });
-    setMessage('Files staged. Review the previews, remove any file you do not want, then upload.');
+    setMessage(selected
+      ? 'Files staged. Review the previews, remove any file you do not want, then upload.'
+      : 'Files selected. Review the previews, then submit to upload and analyze the claim.');
   }
 
   async function uploadDocuments() {
@@ -344,7 +784,9 @@ export default function App() {
         onUploadProgress: (progress) => setUploadProgress(progress.total ? Math.round(progress.loaded * 100 / progress.total) : 0),
       });
       const failed = response.data.documents.filter((doc) => doc.extraction_status !== 'extracted');
-      setMessage(failed.length ? `Uploaded ${files.length} file(s); ${failed.length} need attention because text extraction was incomplete.` : `Uploaded and extracted ${files.length} document(s).`);
+      setMessage(failed.length
+        ? `Uploaded ${files.length} file(s); ${failed.length} need attention. Upload and text extraction do not mean AI verification succeeded.`
+        : `Uploaded and extracted ${files.length} document(s). AI verification has not run yet.`);
       setStagedFiles([]);
       await refreshSelected();
     } catch (error) { setMessage(error.response?.data?.detail || 'Upload failed.'); }
@@ -395,6 +837,105 @@ export default function App() {
     finally { setBusy(false); }
   }
 
+  async function resolveIssue(issue, resolutionNote, resolutionBasis) {
+    if (!selected) return false;
+    const selectionVersionAtStart = selectionVersion.current;
+    const reviewer = authEnabled
+      ? authRole
+      : window.prompt('Reviewer name for this local demo (this is not authentication):');
+    if (!reviewer?.trim()) return false;
+    setBusy(true);
+    try {
+      const { data } = await api.post(
+        `/claims/${selected.id}/issues/resolve`,
+        {
+          issue,
+          resolution_note: resolutionNote,
+          resolution_basis: resolutionBasis || undefined,
+        },
+        { headers: { 'X-Actor': reviewer.trim() } },
+      );
+      if (selectionVersion.current === selectionVersionAtStart) setSelected(data);
+      setMessage('Issue resolution recorded. Any remaining issues still block final approval or rejection.');
+      await refreshSelected();
+      return true;
+    } catch (error) {
+      setMessage(error.response?.data?.detail || 'Issue resolution was not recorded.');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const recommendationUnresolvedIssues = Array.isArray(selected?.final_recommendation?.unresolved_issues)
+    ? selected.final_recommendation.unresolved_issues : [];
+  const recommendationOutcome = selected?.final_recommendation?.outcome
+    || selected?.final_recommendation?.status;
+  const finalDecisionBlocked = Boolean(selected && (
+    selected.status !== 'verified'
+    || (Array.isArray(selected.issues) && selected.issues.length > 0)
+    || recommendationUnresolvedIssues.length > 0
+    || recommendationOutcome === 'needs_human_review'
+  ));
+
+  async function loadAIConfiguration() {
+    try {
+      const { data } = await api.get('/ai/providers');
+      setAiProviders(data.providers || []);
+      setAiSelection(data.selected);
+      const selectedProvider = (data.providers || []).find((item) => item.provider === data.selected.provider);
+      setAiConnectionStatus(selectedProvider?.configured ? 'Configured · not verified' : 'Not configured');
+    } catch (error) {
+      setAiConnectionStatus('Configuration unavailable');
+      setMessage(error.response?.data?.detail || 'Could not load AI configuration.');
+    }
+  }
+
+  function connectionErrorMessage(error) {
+    const status = error.response?.status;
+    const detail = error.response?.data?.detail;
+    if (typeof detail === 'string' && detail.trim()) return detail;
+    if (status === 401) return 'Invalid provider credentials (HTTP 401).';
+    if (status === 403) return 'Provider access or permission denied (HTTP 403).';
+    if (status === 404) return 'Selected provider model or endpoint is unavailable (HTTP 404).';
+    if (status === 429) return 'Provider rate limit or quota reached (HTTP 429).';
+    if (status === 504) return 'Provider request timed out.';
+    if (status === 502) return 'Could not reach the provider or received an invalid response.';
+    if (error.code === 'ECONNABORTED') return 'Provider connection timed out.';
+    return 'Provider connection test failed.';
+  }
+
+  async function testAIConnection() {
+    setAiTesting(true);
+    setAiConnectionStatus('Testing connection');
+    try {
+      const { data } = await api.post('/ai/test-connection', aiSelection);
+      setAiConnectionStatus(data.success ? 'Connected' : 'Connection failed');
+      setMessage(data.message || 'Provider connection successful.');
+    } catch (error) {
+      const message = connectionErrorMessage(error);
+      setAiConnectionStatus(message);
+      setMessage(message);
+    } finally {
+      setAiTesting(false);
+    }
+  }
+
+  async function saveAIConfiguration(event) {
+    event.preventDefault();
+    setAiSaving(true);
+    try {
+      const { data } = await api.put('/ai/configuration', aiSelection);
+      setAiSelection({ provider: data.provider, model: data.model, routing_mode: data.routing_mode });
+      setMessage('AI configuration saved and applied to subsequent claim analysis.');
+      await loadAIConfiguration();
+    } catch (error) {
+      setMessage(error.response?.data?.detail || 'Could not save AI configuration.');
+    } finally {
+      setAiSaving(false);
+    }
+  }
+
   const stats = useMemo(() => metrics || {}, [metrics]);
   const pendingReviewCount = stats.under_review_claims != null && stats.needs_information_claims != null
     ? stats.under_review_claims + stats.needs_information_claims
@@ -404,7 +945,7 @@ export default function App() {
     ? riskDistribution.high + riskDistribution.medium
     : null;
   const metricUnavailable = metrics === null && !loading;
-  const newClaim = () => { selectClaim(null); setStagedFiles([]); setForm(blankForm); setTab('claims'); };
+  const newClaim = () => { selectClaim(null); setStagedFiles([]); setSubmissionStage(''); setUploadProgress(0); setTab('claims'); };
 
   if (!authChecked) return <div className="auth-shell"><div className="auth-card"><ShieldCheck /><h1>ClaimGuard</h1><p>Connecting to the API…</p></div></div>;
   if (authEnabled && !accessToken) return <div className="auth-shell"><form className="auth-card" onSubmit={signIn}><div className="brandmark"><ShieldCheck /></div><h1>ClaimGuard</h1><p>Sign in with an account configured by the project administrator.</p>{message && <div className="toast">{message}</div>}<label>Username<input required autoComplete="username" value={loginForm.username} onChange={(event) => setLoginForm({ ...loginForm, username: event.target.value })} /></label><label>Password<input required type="password" autoComplete="current-password" value={loginForm.password} onChange={(event) => setLoginForm({ ...loginForm, password: event.target.value })} /></label><button className="primary" disabled={busy}>Sign in</button></form></div>;
@@ -416,11 +957,12 @@ export default function App() {
       <button className={tab === 'home' ? 'nav active' : 'nav'} aria-current={tab === 'home' ? 'page' : undefined} onClick={() => setTab('home')}><ShieldCheck /> Home</button>
       <button className={tab === 'claims' ? 'nav active' : 'nav'} aria-label="Claims workspace" aria-current={tab === 'claims' ? 'page' : undefined} onClick={() => setTab('claims')}><FileText /> Claims <span>{stats.claims_total ?? claims.length}</span></button>
       <button className={tab === 'monitoring' ? 'nav active' : 'nav'} onClick={() => setTab('monitoring')}><Activity /> AI monitoring</button>
+      <button className={tab === 'settings' ? 'nav active' : 'nav'} onClick={() => { setTab('settings'); loadAIConfiguration(); }}><Settings2 /> Settings</button>
       <div className="side-bottom"><div className="secure"><ShieldCheck size={16} /><span>Backend-controlled AI<br /><small>Provider credentials stay server-side</small></span></div><small>CA4 · Decision support only</small></div>
     </aside>
 
     <main className="main">
-      <header className="topbar"><div><div className="eyebrow">CLAIMGUARD / CLAIM INTELLIGENCE</div><h1>{tab === 'home' ? 'Home' : tab === 'claims' ? 'Claims workspace' : 'AI monitoring'}</h1></div><div className="head-actions">{authEnabled && <span className="role-label">{authRole}</span>}{['home', 'claims'].includes(tab) && <button className="primary" onClick={newClaim}><Plus size={16} /> New claim</button>}{authEnabled && <button className="secondary" onClick={() => { setAuthToken(null); setAccessToken(''); setAuthRole(''); }}>Sign out</button>}<button className="iconbtn" onClick={load} aria-label="Refresh dashboard"><RefreshCw size={17} /></button></div></header>
+      <header className="topbar"><div><div className="eyebrow">CLAIMGUARD / CLAIM INTELLIGENCE</div><h1>{tab === 'home' ? 'Home' : tab === 'claims' ? 'Claims workspace' : tab === 'settings' ? 'AI configuration' : 'AI monitoring'}</h1></div><div className="head-actions">{authEnabled && <span className="role-label">{authRole}</span>}{['home', 'claims'].includes(tab) && <button className="primary" onClick={newClaim}><Plus size={16} /> New claim</button>}{authEnabled && <button className="secondary" onClick={() => { setAuthToken(null); setAccessToken(''); setAuthRole(''); }}>Sign out</button>}<button className="iconbtn" onClick={load} aria-label="Refresh dashboard"><RefreshCw size={17} /></button></div></header>
       {message && <div className="toast" role="status" aria-live="polite" onClick={() => setMessage('')}>{message}<span aria-hidden="true">×</span></div>}
 
       {tab === 'home' && <>
@@ -474,17 +1016,64 @@ export default function App() {
           </section>
 
           <section className="panel detail-panel">
-            <div className="panel-head"><div><h2>{selected ? `Claim #${selected.id}` : 'New claim intake'}</h2><p>{selected ? 'Claim information, evidence and review history' : 'Create a claim record; missing fields stay blank'}</p></div>{selected && <span className={statusClass(selected.status)}>{(selected.status || '').replaceAll('_', ' ')}</span>}</div>
-            {!selected ? <form className="claim-form" onSubmit={createClaim}>
-              <label>Claimant name<input minLength="2" maxLength="160" value={form.claimant_name} onChange={(event) => setForm({ ...form, claimant_name: event.target.value })} placeholder="e.g. Priya Sharma" /></label>
-              <label>Policy number<input maxLength="80" value={form.policy_number} onChange={(event) => setForm({ ...form, policy_number: event.target.value })} placeholder="POL-2026-001" /></label>
-              <div className="two"><label>Incident date<input type="date" value={form.incident_date} onChange={(event) => setForm({ ...form, incident_date: event.target.value })} /></label><label>Claim amount (INR)<input type="number" min="0.01" step="0.01" value={form.claim_amount} onChange={(event) => setForm({ ...form, claim_amount: event.target.value })} placeholder="85000" /></label></div>
-              <label>Incident description<textarea rows="4" maxLength="10000" value={form.incident_description} onChange={(event) => setForm({ ...form, incident_description: event.target.value })} placeholder="Describe the incident…" /></label>
-              <button className="primary" disabled={busy}><Plus size={17} /> Create claim</button>
+            <div className="panel-head"><div><h2>{selected ? `Claim #${selected.id}` : 'New claim intake'}</h2><p>{selected ? 'Claim information, evidence and review history' : 'Upload the claim form and supporting documents to begin analysis'}</p></div>{selected && <span className={statusClass(selected.status)}>{(selected.status || '').replaceAll('_', ' ')}</span>}</div>
+            {!selected ? <form className="claim-form" onSubmit={submitNewClaim} aria-busy={busy}>
+              <div
+                className="dropzone"
+                onDragOver={(event) => event.preventDefault()}
+                onDrop={(event) => { event.preventDefault(); stageFiles(event.dataTransfer.files); }}
+              >
+                <Upload size={20} />
+                <b>Upload a claim form and supporting documents</b>
+                <small>PDF, DOCX, TXT, PNG, JPG or JPEG · up to 10 files · 12 MB each</small>
+                <label className="secondary file-picker">
+                  Browse files
+                  <input
+                    type="file"
+                    aria-label="Select claim documents"
+                    accept=".pdf,.docx,.txt,.png,.jpg,.jpeg"
+                    multiple
+                    disabled={busy}
+                    onChange={(event) => { stageFiles(event.target.files); event.target.value = ''; }}
+                  />
+                </label>
+              </div>
+              {!!stagedFiles.length && <div className="staged-list">
+                <div className="section-title">Selected documents ({stagedFiles.length}/10)</div>
+                {stagedFiles.map((file, index) => <div className="staged-file" key={`${file.name}-${file.lastModified}-${index}`}>
+                  <FilePreview file={file} />
+                  <div><b>{file.name}</b><small>{Math.ceil(file.size / 1024)} KB</small></div>
+                  <button
+                    type="button"
+                    className="iconbtn"
+                    disabled={busy}
+                    aria-label={`Remove ${file.name}`}
+                    onClick={() => setStagedFiles((current) => current.filter((_, item) => item !== index))}
+                  >×</button>
+                </div>)}
+              </div>}
+              {busy && <div className="submission-progress" role="status" aria-live="polite">
+                <b>{submissionStage === 'creating'
+                  ? 'Creating claim draft…'
+                  : submissionStage === 'uploading'
+                    ? 'Uploading documents…'
+                    : 'Analyzing claim and verifying extracted details…'}</b>
+                {submissionStage === 'uploading' && <span>{uploadProgress}%</span>}
+                {submissionStage === 'uploading' && <div className="progress"><span style={{ width: `${uploadProgress}%` }} /></div>}
+              </div>}
+              <button className="primary" type="submit" disabled={busy || !stagedFiles.length}>
+                {busy ? 'Processing claim…' : 'Submit and Analyze Claim'}
+              </button>
             </form> : <div className="detail-content">
               <div className="detail-grid"><Info label="Claimant" value={selected.claimant_name || 'Not provided'} /><Info label="Policy number" value={selected.policy_number || 'Not provided'} /><Info label="Incident date" value={selected.incident_date || 'Not provided'} /><Info label="Claim amount" value={money(selected.claim_amount)} /></div>
               <div className="description">{selected.incident_description || 'No incident description provided.'}</div>
-              {!!selected.issues?.length && <div className="issues"><b><AlertTriangle size={16} /> Issues requiring attention</b>{selected.issues.map((issue, index) => <p key={index}>• {issue}</p>)}</div>}
+              <ClaimIssueResolutionPanel
+                claim={selected}
+                authEnabled={authEnabled}
+                authRole={authRole}
+                busy={busy}
+                onResolve={resolveIssue}
+              />
               <div className="section-title">Claim processing timeline</div><WorkflowTimeline claim={selected} />
               <div className="section-title">Supporting documents</div>
               <div className="dropzone" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); stageFiles(event.dataTransfer.files); }}>
@@ -494,19 +1083,82 @@ export default function App() {
               {!!stagedFiles.length && <div className="staged-list"><div className="section-title">Ready to upload ({stagedFiles.length})</div>{stagedFiles.map((file, index) => <div className="staged-file" key={`${file.name}-${file.lastModified}-${index}`}><FilePreview file={file} /><div><b>{file.name}</b><small>{Math.ceil(file.size / 1024)} KB</small></div><button className="iconbtn" disabled={busy} aria-label={`Remove ${file.name}`} onClick={() => setStagedFiles((current) => current.filter((_, item) => item !== index))}>×</button></div>)}<button className="primary" onClick={uploadDocuments} disabled={busy}>{busy ? `Uploading ${uploadProgress}%` : `Upload ${stagedFiles.length} file(s)`}</button></div>}
               <div className="actions"><button className="primary" onClick={analyzeClaim} disabled={busy}><BrainCircuit size={16} /> Analyze claim</button></div>
               {uploadProgress > 0 && <div className="progress" aria-label={`Upload ${uploadProgress}%`}><span style={{ width: `${uploadProgress}%` }} /></div>}
-              <div className="document-list">{documents.map((doc) => <div className="document-row" key={doc.id}><FileText size={16} /><div><b>{doc.filename}</b><small>{Math.ceil(doc.size_bytes / 1024)} KB · {doc.characters_extracted} extracted characters · {doc.extraction_status.replaceAll('_', ' ')}</small>{doc.extraction_error && <small className="error-text">{doc.extraction_error}</small>}</div><button className="iconbtn" title="Download document" onClick={() => window.open(`${api.defaults.baseURL}/claims/${selected.id}/documents/${doc.id}/file`, '_blank', 'noopener')}><Download size={15} /></button></div>)}{!documents.length && <div className="empty compact">No documents attached.</div>}</div>
+              <p className="classification-disclaimer document-classification-disclaimer">Document type is descriptive only; it does not prove authenticity or policy coverage.</p>
+              <div className="document-list">{documents.map((doc, index) => {
+                const confidence = doc.classification_confidence == null ? null : Number(doc.classification_confidence);
+                return <div className="document-row" key={doc.id ?? `${doc.filename || 'document'}-${index}`}>
+                  <FileText size={16} />
+                  <div>
+                    <b>{doc.filename || 'Filename unavailable'}</b>
+                    <small>{doc.id != null ? `Document #${doc.id} · ` : ''}{doc.size_bytes == null ? 'Size unavailable' : `${Math.ceil(doc.size_bytes / 1024)} KB`} · {doc.characters_extracted ?? 0} extracted characters · {readableValue(doc.extraction_status, 'extraction status unavailable').replaceAll('_', ' ')}</small>
+                    <small>Type: {readableValue(doc.document_type, 'not recorded').replaceAll('_', ' ')} · Classification: {readableValue(doc.classification_status, 'not recorded').replaceAll('_', ' ')}</small>
+                    {Number.isFinite(confidence) && <small>Classification confidence: {Math.round(confidence * 100)}%</small>}
+                    {doc.classification_reason && <small>{doc.classification_reason}</small>}
+                    {doc.extraction_error && <small className="error-text">{doc.extraction_error}</small>}
+                  </div>
+                  {doc.id != null && <button className="iconbtn" title={`Download ${doc.filename || 'document'}`} onClick={() => window.open(`${api.defaults.baseURL}/claims/${selected.id}/documents/${doc.id}/file`, '_blank', 'noopener')}><Download size={15} /></button>}
+                </div>;
+              })}{!documents.length && <div className="empty compact">No documents attached.</div>}</div>
               <div className="section-title">AI extraction and independent verification</div>
               {selected.extracted_data && Object.keys(selected.extracted_data).length > 0 ? <JsonViewer key={selected.id} value={selected.extracted_data} /> : <div className="empty compact">No analysis saved yet. Add evidence, then select Analyze claim.</div>}
               {selected.verification && Object.keys(selected.verification).length > 0 && <div className="verify"><b>{selected.verification.agrees ? 'Independent verification agrees' : 'Verification requires attention'}</b><p>{selected.verification.notes}</p><small>Provider: {selected.verification.verification_provider || 'unavailable'} · Prompt: {selected.verification.prompt_version || '—'}</small></div>}
+              <div className="section-title">AI usage and cost history</div>
+              <ClaimAIUsage usage={claimAIUsage} loading={claimAIUsageLoading} />
               <div className="assessment-grid"><PolicyAssessmentCard assessment={selected.policy_validation} /><FraudRiskCard assessment={selected.fraud_assessment} /></div>
-              <RecommendationCard recommendation={selected.final_recommendation} />
-              <div className="review-actions"><div className="section-title">Human review</div><p>{authEnabled ? `Signed in as ${authRole}; backend role checks are enforced.` : 'Demo actor names are caller supplied and are not authentication. Consequential actions require a human and backend rules.'}</p><button onClick={() => review('approve')} className="approve" disabled={busy || (authEnabled && !['reviewer', 'admin'].includes(authRole))}><CheckCircle2 size={15} /> Approve</button><button onClick={() => review('reject')} className="reject" disabled={busy || (authEnabled && !['reviewer', 'admin'].includes(authRole))}>Reject</button><button onClick={() => review('request_information')} className="secondary" disabled={busy || (authEnabled && !['reviewer', 'admin'].includes(authRole))}>Request information</button></div>
+              <RecommendationCard recommendation={selected.final_recommendation} reviewerDecision={selected.decision} />
+              <div className="review-actions">
+                <div className="section-title">Human review</div>
+                <p>{authEnabled ? `Signed in as ${authRole}; backend role checks are enforced.` : 'Demo actor names are caller supplied and are not authentication. Consequential actions require a human and backend rules.'}</p>
+                {finalDecisionBlocked && <p className="decision-blocked" aria-live="polite">Unresolved issues or incomplete verification still prevent final approval or rejection. Resolve issues explicitly and re-analyze if the underlying evidence changes.</p>}
+                <button onClick={() => review('approve')} className="approve" disabled={busy || finalDecisionBlocked || (authEnabled && !['reviewer', 'admin'].includes(authRole))}><CheckCircle2 size={15} /> Approve</button>
+                <button onClick={() => review('reject')} className="reject" disabled={busy || finalDecisionBlocked || (authEnabled && !['reviewer', 'admin'].includes(authRole))}>Reject</button>
+                <button onClick={() => review('request_information')} className="secondary" disabled={busy || (authEnabled && !['reviewer', 'admin'].includes(authRole))}>Request information</button>
+              </div>
               <section className="activity-panel claim-activity"><h3>Claim activity</h3><ActivityList events={auditEvents} /></section>
             </div>}
           </section>
         </div>
         <section className="panel mini activity-panel"><h3>Recent activity</h3><ActivityList events={activity} loading={loading && metrics === null} unavailable={metricUnavailable} /></section>
       </>}
+
+      {tab === 'settings' && <section className="panel ai-settings-panel">
+        <div className="panel-head"><div><h2>Settings → AI Configuration</h2><p>Credentials remain on the backend; this page only selects a configured provider and model.</p></div></div>
+        <form className="ai-settings-form" onSubmit={saveAIConfiguration}>
+          <div className="ai-settings-grid">
+            <label>AI provider
+              <select value={aiSelection.provider} onChange={(event) => {
+                const provider = event.target.value;
+                const info = aiProviders.find((item) => item.provider === provider);
+                setAiSelection((current) => ({ ...current, provider, model: info?.models?.[0] || current.model }));
+                setAiConnectionStatus(info?.configured ? 'Configured' : 'Not configured');
+              }}>
+                {aiProviders.map((item) => <option key={item.provider} value={item.provider}>{item.provider.charAt(0).toUpperCase() + item.provider.slice(1)}</option>)}
+                {!aiProviders.length && <><option value="groq">Groq</option><option value="gemini">Gemini</option><option value="openrouter">OpenRouter</option></>}
+              </select>
+            </label>
+            <label>Model
+              <select value={aiSelection.model} onChange={(event) => setAiSelection((current) => ({ ...current, model: event.target.value }))}>
+                {(aiProviders.find((item) => item.provider === aiSelection.provider)?.models || []).map((model) => <option key={model} value={model}>{model}</option>)}
+              </select>
+            </label>
+            <label>AI routing mode
+              <select value={aiSelection.routing_mode} onChange={(event) => setAiSelection((current) => ({ ...current, routing_mode: event.target.value }))}>
+                <option value="manual">Manual provider selection</option>
+                <option value="automatic">Automatic fallback</option>
+              </select>
+            </label>
+          </div>
+          <div className={`ai-status ${aiConnectionStatus.toLowerCase().replaceAll(' ', '-')}`}>
+            <b>Connection status</b>
+            <span>{aiConnectionStatus}</span>
+          </div>
+          <div className="ai-settings-actions">
+            <button type="button" className="secondary" disabled={aiTesting || aiSaving} onClick={testAIConnection}>{aiTesting ? 'Testing connection…' : 'Test Connection'}</button>
+            <button type="submit" className="primary" disabled={aiTesting || aiSaving || (authEnabled && !['admin'].includes(authRole))}>{aiSaving ? 'Saving…' : 'Save Configuration'}</button>
+          </div>
+          {authEnabled && authRole !== 'admin' && <p className="ai-admin-note">Administrator role required to change global AI configuration.</p>}
+        </form>
+      </section>}
 
       {tab === 'monitoring' && <section className="panel eval-panel">
         <div className="panel-head"><div><h2>AI budget and provider executions</h2><p>Monthly spend, unresolved liabilities, usage estimates and failures</p></div><span className="count">{modelRuns.length} RUNS</span></div>
@@ -540,7 +1192,7 @@ export default function App() {
             <small>Evidence: {item.evidence_reference}</small>
           </div>)}
         </section>}
-        <div className="run-list">{modelRuns.map((run) => <div className="run-row" key={run.id}><div><b>{run.provider} · {run.model}</b><small>Claim {run.claim_id || '—'} · {run.stage} · {when(run.created_at)}</small><small>{run.usage_status === 'unavailable' ? 'Token usage unavailable' : `${run.input_tokens} input / ${run.output_tokens} output tokens (${run.usage_status || 'usage source unknown'})`}</small><small>{run.cost_status === 'configured_estimate' && run.estimated_cost_usd != null ? `Estimated ${usd(run.estimated_cost_usd)}` : 'Cost unavailable'}</small>{run.error && <small className="error-text">{run.error}</small>}</div><span>{run.latency_ms} ms</span><span className={run.success ? 'run-ok' : 'run-error'}>{run.success ? 'Success' : 'Failed'}</span></div>)}{!modelRuns.length && <div className="empty">No model execution records yet.</div>}</div>
+        <div className="run-list">{modelRuns.map((run) => <ModelRunRow key={run.id} run={run} />)}{!modelRuns.length && <div className="empty">No model execution records yet.</div>}</div>
       </section>}
 
       <footer>CLAIMGUARD · Decision support only · Human review required for consequential claim decisions</footer>

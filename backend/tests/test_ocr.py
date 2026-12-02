@@ -55,7 +55,7 @@ def test_docx_document_text_is_extracted():
     assert 'INR 12500' in text
 
 
-def test_pdf_text_is_extracted_without_ocr():
+def test_pdf_text_is_extracted_without_ocr_and_keeps_page_boundaries():
     import fitz
 
     document = fitz.open()
@@ -63,11 +63,16 @@ def test_pdf_text_is_extracted_without_ocr():
     page.insert_text((40, 60), 'Claimant Name: PDF Test')
     page.insert_text((40, 90), 'Policy Number: PDF-POL-123')
     page.insert_text((40, 120), 'Claim Amount: INR 4200')
+    second_page = document.new_page(width=300, height=200)
+    second_page.insert_text((40, 60), 'Incident Date: 2026-03-14')
     stream = BytesIO(document.tobytes())
     document.close()
 
     text, status, error = _extract_document(stream.getvalue(), '.pdf')
 
     assert status == 'extracted', error
+    assert '[PAGE 1]' in text
+    assert '[PAGE 2]' in text
     assert 'PDF Test' in text
     assert 'PDF-POL-123' in text
+    assert 'Incident Date: 2026-03-14' in text

@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     groq_model: str = 'openai/gpt-oss-120b'
     openrouter_api_key: str = ''
     openrouter_model: str = 'openai/gpt-oss-120b'
+    ai_provider: str = 'groq'
+    ai_routing_mode: str = 'automatic'
     ai_monthly_budget_usd: float = 5.0
     ai_cost_rates_json: str = '{}'
     ai_max_output_tokens: int = 1800
@@ -46,6 +48,20 @@ class Settings(BaseSettings):
     def validate_upload_limit(cls, value):
         if not 1 <= value <= 50:
             raise ValueError('MAX_UPLOAD_MB must be between 1 and 50')
+        return value
+
+    @field_validator('ai_provider')
+    @classmethod
+    def validate_ai_provider(cls, value):
+        if value not in {'groq', 'gemini', 'openrouter'}:
+            raise ValueError('AI_PROVIDER must be groq, gemini, or openrouter')
+        return value
+
+    @field_validator('ai_routing_mode')
+    @classmethod
+    def validate_ai_routing_mode(cls, value):
+        if value not in {'manual', 'automatic'}:
+            raise ValueError('AI_ROUTING_MODE must be manual or automatic')
         return value
 
     @field_validator('ai_timeout_seconds')
